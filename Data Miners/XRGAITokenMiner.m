@@ -481,7 +481,7 @@ static void XRGJournalChanged(ConstFSEventStreamRef stream, void *context, size_
         codexStatePath = [self findCodexState];
         herdrUsagePath = [[NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES) firstObject]
             stringByAppendingPathComponent:@"herdr-control/local-model-usage.sqlite3"];
-        geminiFileModTimes = [[NSMutableDictionary alloc] init];
+        geminiFileCache = [[NSMutableDictionary alloc] init];
         cachedJSONLTokens = 0;
         cachedCodexTokens = 0;
         cachedGeminiTokens = 0;
@@ -1280,203 +1280,155 @@ static void XRGJournalChanged(ConstFSEventStreamRef stream, void *context, size_
     return ready;
 }
 
-- (void)updateGeminiCacheInBackground {
-    NSFileManager *fm = [NSFileManager defaultManager];
+typedef struct {
+    UInt64 input, output, total;
+    double inputCost, outputCost;
+} XRGGeminiUsage;
 
-    if (![fm fileExistsAtPath:geminiTmpPath]) {
-        return;
+static XRGGeminiUsage XRGUnboxGeminiUsage(NSValue *value) {
+    XRGGeminiUsage usage = {0};
+    [value getValue:&usage size:sizeof(usage)];
+    return usage;
+}
+
+// Gemini can repeat a response when it attaches tool calls or copies a session.
+// Later snapshots of the same response can also carry higher cumulative counts.
+static void XRGMergeGeminiUsage(NSMutableDictionary *receipts, NSArray *key, XRGGeminiUsage next) {
+    NSValue *existing = receipts[key];
+    if (existing) {
+        XRGGeminiUsage prior = XRGUnboxGeminiUsage(existing);
+        if (next.input <= prior.input && next.output <= prior.output && next.total <= prior.total) return;
+        if (prior.input >= next.input) { next.input = prior.input; next.inputCost = prior.inputCost; }
+        if (prior.output >= next.output) { next.output = prior.output; next.outputCost = prior.outputCost; }
+        next.total = MAX(prior.total, next.total);
     }
+    receipts[key] = [NSValue valueWithBytes:&next objCType:@encode(XRGGeminiUsage)];
+}
 
-    // Get current cache state (thread-safe)
-    dispatch_semaphore_wait(cacheSemaphore, DISPATCH_TIME_FOREVER);
-    UInt64 totalTokens = cachedGeminiTokens;
-    UInt64 totalInputTokens = cachedGeminiInputTokens;
-    UInt64 totalOutputTokens = cachedGeminiOutputTokens;
-    double totalGeminiCost = cachedGeminiCost;
-    NSMutableDictionary *modTimes = [geminiFileModTimes mutableCopy];
-    dispatch_semaphore_signal(cacheSemaphore);
+static void XRGReadGeminiMessage(NSMutableDictionary *receipts, NSDictionary *msg, NSString *session,
+                                 NSString *path, NSUInteger index, NSString *defaultModel) {
+    if (![msg isKindOfClass:NSDictionary.class]) return;
+    NSDictionary *tokens = msg[@"tokens"];
+    if (![tokens isKindOfClass:NSDictionary.class]) return;
+    UInt64 input = XRGCount(tokens[@"input"]), output = XRGCount(tokens[@"output"]);
+    UInt64 total = XRGCount(tokens[@"total"]);
+    if (!total) total = input + output;
+    if (!total) return;
+    NSString *model = [msg[@"model"] isKindOfClass:NSString.class] ? msg[@"model"] : defaultModel;
+    XRGModelPricing price = getGeminiModelPricing(model);
+    XRGGeminiUsage usage = { input, output, total, input * price.inputPrice / 1e6,
+                             output * price.outputPrice / 1e6 };
+    NSString *messageID = msg[@"id"];
+    NSArray *key = [messageID isKindOfClass:NSString.class] && messageID.length
+        ? @[session ?: path, messageID] : @[path, @(index)];
+    XRGMergeGeminiUsage(receipts, key, usage);
+}
 
-    BOOL anyChanges = NO;
+static NSDictionary *XRGReadGeminiReceipts(NSString *path) {
+    NSMutableDictionary *receipts = [NSMutableDictionary dictionary];
+    if ([path.pathExtension isEqualToString:@"jsonl"]) {
+        FILE *file = fopen(path.fileSystemRepresentation, "r");
+        if (!file) return nil;
+        char *line = NULL;
+        size_t capacity = 0;
+        ssize_t size;
+        NSString *session = nil;
+        NSUInteger index = 0;
+        while ((size = getline(&line, &capacity, file)) > 0) {
+            ++index;
+            if (!strstr(line, "\"tokens\"") && !strstr(line, "\"sessionId\"")) continue;
+            @autoreleasepool {
+                NSData *data = [NSData dataWithBytesNoCopy:line length:size freeWhenDone:NO];
+                NSDictionary *row = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                if (![row isKindOfClass:NSDictionary.class]) continue;
+                if ([row[@"sessionId"] isKindOfClass:NSString.class]) session = row[@"sessionId"];
+                XRGReadGeminiMessage(receipts, row, session, path, index, nil);
+            }
+        }
+        BOOL readOK = !ferror(file);
+        free(line);
+        fclose(file);
+        return readOK ? receipts : nil;
+    }
+    NSData *data = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
+    if (!data) return nil;
+    NSDictionary *doc = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![doc isKindOfClass:NSDictionary.class] || ![doc[@"messages"] isKindOfClass:NSArray.class]) return nil;
+    NSString *session = [doc[@"sessionId"] isKindOfClass:NSString.class] ? doc[@"sessionId"] : nil;
+    NSString *model = [doc[@"model"] isKindOfClass:NSString.class] ? doc[@"model"] : nil;
+    NSUInteger index = 0;
+    for (NSDictionary *msg in doc[@"messages"]) XRGReadGeminiMessage(receipts, msg, session, path, ++index, model);
+    return receipts;
+}
 
-    // Traverse <hash>/chats/ directories
-    NSArray *hashes = [fm contentsOfDirectoryAtPath:geminiTmpPath error:nil];
-    if (!hashes) return;
+static XRGGeminiUsage XRGSumGeminiReceipts(NSDictionary *receipts) {
+    XRGGeminiUsage sum = {0};
+    for (NSValue *value in receipts.objectEnumerator) {
+        XRGGeminiUsage u = XRGUnboxGeminiUsage(value);
+        sum.input += u.input;
+        sum.output += u.output;
+        sum.total += u.total;
+        sum.inputCost += u.inputCost;
+        sum.outputCost += u.outputCost;
+    }
+    return sum;
+}
 
-    for (NSString *hashDir in hashes) {
-        NSString *hashPath = [geminiTmpPath stringByAppendingPathComponent:hashDir];
-        BOOL isDir = NO;
-        if (![fm fileExistsAtPath:hashPath isDirectory:&isDir] || !isDir) continue;
-
-        NSString *chatsPath = [hashPath stringByAppendingPathComponent:@"chats"];
-        if (![fm fileExistsAtPath:chatsPath isDirectory:&isDir] || !isDir) continue;
-
-        NSArray *files = [fm contentsOfDirectoryAtPath:chatsPath error:nil];
-        if (!files) continue;
-
-        for (NSString *filename in files) {
-            // Support both .json and .jsonl (modern gemini CLI uses .jsonl)
-            if ([filename hasPrefix:@"session-"] && ([filename hasSuffix:@".json"] || [filename hasSuffix:@".jsonl"])) {
-                NSString *filePath = [chatsPath stringByAppendingPathComponent:filename];
-                
-                NSDictionary *attrs = [fm attributesOfItemAtPath:filePath error:nil];
-                if (!attrs) continue;
-                
-                NSDate *modTime = [attrs fileModificationDate];
-                NSDate *oldModTime = modTimes[filePath];
-                
-                if (oldModTime && [modTime isEqualToDate:oldModTime]) {
-                    continue; // Skip unchanged file
-                }
-                
-                anyChanges = YES;
-                
-                // Subtract old values if they exist
-                NSNumber *oldTokens = modTimes[[filePath stringByAppendingString:@"_tokens"]];
-                NSNumber *oldInput = modTimes[[filePath stringByAppendingString:@"_input"]];
-                NSNumber *oldOutput = modTimes[[filePath stringByAppendingString:@"_output"]];
-                NSNumber *oldCost = modTimes[[filePath stringByAppendingString:@"_cost"]];
-                
-                if (oldTokens) totalTokens -= [oldTokens unsignedLongLongValue];
-                if (oldInput) totalInputTokens -= [oldInput unsignedLongLongValue];
-                if (oldOutput) totalOutputTokens -= [oldOutput unsignedLongLongValue];
-                if (oldCost) totalGeminiCost -= [oldCost doubleValue];
-                
-                UInt64 fileInput = 0;
-                UInt64 fileOutput = 0;
-                double fileCost = 0.0;
-                
-                UInt64 fileTokens = [self parseGeminiSessionFile:filePath inputTokens:&fileInput outputTokens:&fileOutput cost:&fileCost];
-                
-                totalTokens += fileTokens;
-                totalInputTokens += fileInput;
-                totalOutputTokens += fileOutput;
-                totalGeminiCost += fileCost;
-                
-                // Update mod times and cached values for this file
-                modTimes[filePath] = modTime;
-                modTimes[[filePath stringByAppendingString:@"_tokens"]] = @(fileTokens);
-                modTimes[[filePath stringByAppendingString:@"_input"]] = @(fileInput);
-                modTimes[[filePath stringByAppendingString:@"_output"]] = @(fileOutput);
-                modTimes[[filePath stringByAppendingString:@"_cost"]] = @(fileCost);
+- (void)updateGeminiCacheInBackground {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSArray *projects = [fm contentsOfDirectoryAtPath:geminiTmpPath error:nil];
+    if (!projects) return;
+    BOOL changed = NO;
+    for (NSString *project in projects) {
+        if ([project.lowercaseString containsString:@"cfgi"]) continue;
+        NSString *chats = [[geminiTmpPath stringByAppendingPathComponent:project] stringByAppendingPathComponent:@"chats"];
+        for (NSString *filename in [fm contentsOfDirectoryAtPath:chats error:nil]) {
+            if (![filename hasPrefix:@"session-"] ||
+                !([filename.pathExtension isEqual:@"json"] || [filename.pathExtension isEqual:@"jsonl"])) continue;
+            NSString *path = [chats stringByAppendingPathComponent:filename];
+            @autoreleasepool {
+                NSDictionary *attrs = [fm attributesOfItemAtPath:path error:nil];
+                NSDate *date = attrs[NSFileModificationDate];
+                NSNumber *size = attrs[NSFileSize];
+                if (!date || !size) continue;
+                NSDictionary *cached = geminiFileCache[path];
+                if ([date isEqual:cached[@"date"]] && [size isEqual:cached[@"size"]]) continue;
+                NSDictionary *receipts = XRGReadGeminiReceipts(path);
+                if (!receipts) continue;
+                geminiFileCache[path] = @{@"date":date, @"size":size, @"receipts":receipts};
+                changed = YES;
             }
         }
     }
-
-    // Thread-safe update of cache if any changes detected
-    if (anyChanges) {
-        dispatch_semaphore_wait(cacheSemaphore, DISPATCH_TIME_FOREVER);
-        cachedGeminiTokens = totalTokens;
-        cachedGeminiInputTokens = totalInputTokens;
-        cachedGeminiOutputTokens = totalOutputTokens;
-        cachedGeminiCost = totalGeminiCost;
-        geminiFileModTimes = modTimes;
-        dispatch_semaphore_signal(cacheSemaphore);
-
-#ifdef XRG_DEBUG
-        NSLog(@"[XRGAITokenMiner] Gemini cache updated: tokens=%llu (in=%llu out=%llu) cost=$%.4f",
-              totalTokens, totalInputTokens, totalOutputTokens, totalGeminiCost);
-#endif
+    XRGGeminiUsage usage = {0};
+    if (changed) {
+        NSMutableDictionary *unique = [NSMutableDictionary dictionary];
+        for (NSDictionary *file in geminiFileCache.objectEnumerator) {
+            NSDictionary *receipts = file[@"receipts"];
+            for (NSArray *key in receipts) {
+                if (!unique[key]) unique[key] = receipts[key];
+                else XRGMergeGeminiUsage(unique, key, XRGUnboxGeminiUsage(receipts[key]));
+            }
+        }
+        usage = XRGSumGeminiReceipts(unique);
     }
     dispatch_semaphore_wait(cacheSemaphore, DISPATCH_TIME_FOREVER);
+    if (changed) {
+        cachedGeminiTokens = usage.total;
+        cachedGeminiInputTokens = usage.input;
+        cachedGeminiOutputTokens = usage.output;
+        cachedGeminiCost = usage.inputCost + usage.outputCost;
+    }
     geminiJournalReady = YES;
     dispatch_semaphore_signal(cacheSemaphore);
 }
 
 - (UInt64)parseGeminiSessionFile:(NSString *)filePath inputTokens:(UInt64 *)outInput outputTokens:(UInt64 *)outOutput cost:(double *)outCost {
-    UInt64 fileTotal = 0;
-    UInt64 fileInput = 0;
-    UInt64 fileOutput = 0;
-    double fileCost = 0.0;
-
-    if ([filePath hasSuffix:@".jsonl"]) {
-        // Handle JSONL format (one JSON object per line)
-        FILE *file = fopen([filePath UTF8String], "r");
-        if (!file) return 0;
-
-        char *line = NULL;
-        size_t linecap = 0;
-        ssize_t linelen;
-
-        while ((linelen = getline(&line, &linecap, file)) > 0) {
-            if (linelen <= 1) continue;
-
-            @autoreleasepool {
-                NSData *jsonData = [NSData dataWithBytesNoCopy:line length:linelen freeWhenDone:NO];
-                NSDictionary *msg = [NSJSONSerialization JSONObjectWithData:jsonData options:0 error:nil];
-                if (!msg || ![msg isKindOfClass:[NSDictionary class]]) continue;
-
-                NSDictionary *tokens = msg[@"tokens"];
-                if (tokens && [tokens isKindOfClass:[NSDictionary class]]) {
-                    UInt64 input = [tokens[@"input"] unsignedLongLongValue];
-                    UInt64 output = [tokens[@"output"] unsignedLongLongValue];
-                    UInt64 total = [tokens[@"total"] unsignedLongLongValue];
-                    NSString *modelName = msg[@"model"];
-                    
-                    if (total == 0) total = input + output;
-                    
-                    fileInput += input;
-                    fileOutput += output;
-                    fileTotal += total;
-                    
-                    // Calculate cost using actual model pricing
-                    if (modelName) {
-                        XRGModelPricing pricing = getGeminiModelPricing(modelName);
-                        fileCost += (input / 1000000.0) * pricing.inputPrice;
-                        fileCost += (output / 1000000.0) * pricing.outputPrice;
-                    } else {
-                        fileCost += (input / 1000000.0) * kGeminiDefaultInputPrice;
-                        fileCost += (output / 1000000.0) * kGeminiDefaultOutputPrice;
-                    }
-                }
-            }
-        }
-        free(line);
-        fclose(file);
-    } else {
-        // Handle legacy single JSON object format
-        NSData *jsonData = [NSData dataWithContentsOfFile:filePath];
-        if (!jsonData) return 0;
-
-        NSDictionary *data = [NSJSONSerialization JSONObjectWithData:jsonData options:0 error:nil];
-        if (!data || ![data isKindOfClass:[NSDictionary class]]) return 0;
-
-        NSArray *messages = data[@"messages"];
-        NSString *modelName = data[@"model"]; // Try top-level model name
-        
-        if (messages && [messages isKindOfClass:[NSArray class]]) {
-            for (NSDictionary *msg in messages) {
-                if (!msg || ![msg isKindOfClass:[NSDictionary class]]) continue;
-                NSDictionary *tokens = msg[@"tokens"];
-                if (tokens && [tokens isKindOfClass:[NSDictionary class]]) {
-                    UInt64 input = [tokens[@"input"] unsignedLongLongValue];
-                    UInt64 output = [tokens[@"output"] unsignedLongLongValue];
-                    UInt64 total = [tokens[@"total"] unsignedLongLongValue];
-                    
-                    if (total == 0) total = input + output;
-                    
-                    fileInput += input;
-                    fileOutput += output;
-                    fileTotal += total;
-                    
-                    // Calculate cost
-                    if (modelName) {
-                        XRGModelPricing pricing = getGeminiModelPricing(modelName);
-                        fileCost += (input / 1000000.0) * pricing.inputPrice;
-                        fileCost += (output / 1000000.0) * pricing.outputPrice;
-                    } else {
-                        fileCost += (input / 1000000.0) * kGeminiDefaultInputPrice;
-                        fileCost += (output / 1000000.0) * kGeminiDefaultOutputPrice;
-                    }
-                }
-            }
-        }
-    }
-
-    if (outInput) *outInput = fileInput;
-    if (outOutput) *outOutput = fileOutput;
-    if (outCost) *outCost = fileCost;
-
-    return fileTotal;
+    XRGGeminiUsage usage = XRGSumGeminiReceipts(XRGReadGeminiReceipts(filePath));
+    if (outInput) *outInput = usage.input;
+    if (outOutput) *outOutput = usage.output;
+    if (outCost) *outCost = usage.inputCost + usage.outputCost;
+    return usage.total;
 }
 
 // Backward compatibility wrappers

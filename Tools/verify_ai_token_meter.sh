@@ -10,7 +10,11 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/xrg-meter.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 awk '!/\/main\.o$/' "$build/Objects-normal/$(uname -m)/XRG.LinkFileList" > "$work/objects"
 
-xcrun clang -fobjc-arc -I "$build/XRG.hmap" -I "$build/XRG-project-headers.hmap" \
-    "$sources/verify_ai_token_meter.m" -filelist "$work/objects" \
-    -framework Cocoa -framework CoreServices -framework IOKit -framework Accelerate -lsqlite3 -o "$work/verify-meter"
-"$work/verify-meter"
+for test in verify_ai_token_meter verify_gemini_receipts; do
+    xcrun clang -fobjc-arc -I "$build/XRG.hmap" -I "$build/XRG-project-headers.hmap" \
+        "$sources/$test.m" -filelist "$work/objects" \
+        -framework Cocoa -framework CoreServices -framework IOKit -framework Accelerate -lsqlite3 -o "$work/$test"
+done
+"$work/verify_ai_token_meter"
+mkdir "$work/gemini-home"
+HOME="$work/gemini-home" CFFIXED_USER_HOME="$work/gemini-home" "$work/verify_gemini_receipts" "$work/gemini-home"

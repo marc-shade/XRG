@@ -105,7 +105,7 @@ typedef NS_ENUM(NSInteger, XRGAIDataStrategy) {
     NSString *hermesDbPath;             // Hermes agent state DB (~/.hermes/state.db)
 
     // JSONL caching for performance (avoid re-parsing every second)
-    NSMutableDictionary *geminiFileModTimes; // Track Gemini file mod times
+    NSMutableDictionary *geminiFileCache; // File metadata and message-level numeric receipts
     UInt64 cachedJSONLTokens;                 // Cached total from last parse
     UInt64 cachedCodexTokens;                 // Cached Codex tokens
     UInt64 cachedGeminiTokens;                // Cached Gemini tokens
