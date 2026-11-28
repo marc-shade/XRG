@@ -112,7 +112,7 @@ The graph reads the current user’s local usage records in the background.
 | Hermes | Session and per-model counts and recorded costs in the default and profile `state.db` files under `~/.hermes/` |
 | Herdr local Codex | Reported input and output from the local `herdr-control/local-model-usage.sqlite3` counter when available |
 
-The vertical gauge compares the latest combined rate with the peak in the displayed history. The label shows tokens per second over the last ten seconds, or the actual interval for a slower sample. A neutral track means idle. A small burst can still fill one pixel after a large spike. The **Show activity bars** preference controls the gauge.
+The vertical gauge compares the latest combined rate with the peak in the displayed history. The label shows tokens per second over the last ten seconds. XRG establishes a new baseline when sampling resumes after a long interruption. A neutral track means idle. A small burst can still fill one pixel after a large spike. The **Show activity bars** preference controls the gauge.
 
 ### Quick Start
 

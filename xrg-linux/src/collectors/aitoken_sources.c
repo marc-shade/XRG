@@ -13,7 +13,7 @@ typedef struct {
     off_t offset;
     guint64 cumulative;
     gint64 modified;
-    gchar *model;
+    gchar *model, *gemini_session;
     GHashTable *models;
 } FileCursor;
 
@@ -27,7 +27,7 @@ struct _XRGTokenSources {
     GHashTable *files, *responses, *models, *sessions;
     GHashTable *threads, *hermes;
     gchar *codex_db, *current_session, *current_model;
-    GHashTable *codex_models;
+    GHashTable *codex_models, *gemini_models, *gemini_receipts;
     gint64 last_scan, latest_claude, last_db_read, last_schema_check;
     ModelTokens claude;
     guint64 legacy_codex, gemini, ollama, live[RATE_COUNT];
@@ -66,6 +66,7 @@ static void free_cursor(gpointer value) {
     FileCursor *cursor = value;
     g_free(cursor->model);
     g_clear_pointer(&cursor->models, g_hash_table_unref);
+    g_free(cursor->gemini_session);
     g_free(cursor);
 }
 
@@ -79,6 +80,8 @@ XRGTokenSources *xrg_token_sources_new(void) {
     XRGTokenSources *s = g_new0(XRGTokenSources, 1);
     s->files = new_table(free_cursor);
     s->codex_models = new_table(g_free);
+    s->gemini_models = new_table(g_free);
+    s->gemini_receipts = new_table(g_free);
     s->responses = new_table(g_free);
     s->models = new_table(g_free);
     s->sessions = new_table(g_free);
@@ -89,6 +92,8 @@ XRGTokenSources *xrg_token_sources_new(void) {
 void xrg_token_sources_free(XRGTokenSources *s) {
     g_hash_table_unref(s->files);
     g_hash_table_unref(s->codex_models);
+    g_hash_table_unref(s->gemini_models);
+    g_hash_table_unref(s->gemini_receipts);
     g_hash_table_unref(s->responses);
     g_hash_table_unref(s->models);
     g_hash_table_unref(s->sessions);
@@ -190,14 +195,49 @@ static void claude_row(XRGTokenSources *s, JsonObject *row, const gchar *path, o
 
 typedef enum { JOURNAL_CLAUDE, JOURNAL_CODEX, JOURNAL_GEMINI } Journal;
 
-static guint64 gemini_tokens(JsonObject *row, GHashTable *models) {
+typedef struct {
+    guint64 input, output, total;
+} GeminiReceipt;
+
+/* Identified messages contribute to the shared session/message index. Return the
+   remaining anonymous tokens to the caller for per-file accounting. */
+static guint64 gemini_tokens(XRGTokenSources *s, JsonObject *row, FileCursor *cursor, const char *path,
+                             gboolean live) {
     JsonObject *usage = object(row, "tokens");
+    if (!usage)
+        return 0;
     guint64 input = number(usage, "input"), output = number(usage, "output");
-    const char *model = string_member(row, "model");
-    if (model && usage)
-        add_tokens(tokens_for(models, model), input, output);
     guint64 total = number(usage, "total");
-    return total ? total : input + output;
+    if (!total)
+        total = input + output;
+    const char *id = string_member(row, "id");
+    const char *model = string_member(row, "model");
+    if (id && *id) {
+        /* Gemini appends the same message again when tool calls are attached.
+           Revisions may grow the receipt; attribute only the increase. */
+        const char *session = cursor->gemini_session ? cursor->gemini_session : path;
+        g_autofree gchar *key = g_strdup_printf("%zu:%s%s", strlen(session), session, id);
+        GeminiReceipt *previous = g_hash_table_lookup(s->gemini_receipts, key);
+        if (!previous) {
+            previous = g_new0(GeminiReceipt, 1);
+            g_hash_table_insert(s->gemini_receipts, g_steal_pointer(&key), previous);
+        }
+        input = advance(input, previous->input);
+        output = advance(output, previous->output);
+        total = advance(total, previous->total);
+        previous->input += input;
+        previous->output += output;
+        previous->total += total;
+        if (model)
+            add_tokens(tokens_for(s->gemini_models, model), input, output);
+        s->gemini += total;
+        if (live)
+            s->live[RATE_GEMINI] += total;
+        return 0;
+    }
+    if (model)
+        add_tokens(tokens_for(cursor->models, model), input, output);
+    return total;
 }
 
 static void read_file(XRGTokenSources *s, Journal kind, const char *path, const GStatBuf *st) {
@@ -217,6 +257,7 @@ static void read_file(XRGTokenSources *s, Journal kind, const char *path, const 
         if (kind == JOURNAL_GEMINI && jsonl) {
             s->gemini -= cursor->cumulative;
             cursor->cumulative = 0;
+            g_clear_pointer(&cursor->gemini_session, g_free);
             if (cursor->models)
                 g_hash_table_remove_all(cursor->models);
         }
@@ -238,13 +279,16 @@ static void read_file(XRGTokenSources *s, Journal kind, const char *path, const 
             return;
         JsonArray *array = json_node_get_array(messages);
         guint64 total = 0, recent = 0;
+        g_free(cursor->gemini_session);
+        cursor->gemini_session = g_strdup(string_member(json_node_get_object(root), "sessionId"));
         g_hash_table_remove_all(cursor->models);
         for (guint i = 0; i < json_array_get_length(array); i++) {
             JsonNode *node = json_array_get_element(array, i);
             if (!JSON_NODE_HOLDS_OBJECT(node))
                 continue;
             JsonObject *row = json_node_get_object(node);
-            guint64 tokens = gemini_tokens(row, cursor->models);
+            gboolean fresh = row_time(row) >= s->last_scan;
+            guint64 tokens = gemini_tokens(s, row, cursor, path, s->last_scan && (same || fresh));
             total += tokens;
             if (row_time(row) >= s->last_scan)
                 recent += tokens;
@@ -277,7 +321,7 @@ static void read_file(XRGTokenSources *s, Journal kind, const char *path, const 
         if (kind == JOURNAL_CODEX && !strstr(line, "\"total_token_usage\"") &&
             !strstr(line, "\"thread_token_usage\"") && !strstr(line, "\"turn_context\""))
             continue;
-        if (kind == JOURNAL_GEMINI && !strstr(line, "\"tokens\""))
+        if (kind == JOURNAL_GEMINI && !strstr(line, "\"tokens\"") && !strstr(line, "\"sessionId\""))
             continue;
         JsonObject *row = parsed_object(parser, line, n);
         if (!row)
@@ -288,7 +332,10 @@ static void read_file(XRGTokenSources *s, Journal kind, const char *path, const 
         }
         gboolean live = s->last_scan && (continuing || row_time(row) >= s->last_scan);
         if (kind == JOURNAL_GEMINI) {
-            guint64 tokens = gemini_tokens(row, cursor->models);
+            const char *session = string_member(row, "sessionId");
+            if (session && !cursor->gemini_session)
+                cursor->gemini_session = g_strdup(session);
+            guint64 tokens = gemini_tokens(s, row, cursor, path, live);
             s->gemini += tokens;
             cursor->cumulative += tokens;
             if (live)
@@ -637,6 +684,7 @@ void xrg_token_sources_read(XRGTokenSources *s, const char *claude_path, const c
     g_autofree char *gemini = g_build_filename(home, ".gemini", "tmp", NULL);
     scan_tree(s, JOURNAL_GEMINI, gemini, 0);
     stats->gemini_tokens = s->gemini;
+    merge_models(stats->model_tokens, s->gemini_models);
     merge_models(stats->model_tokens, s->codex_models);
     g_hash_table_iter_init(&it, s->files);
     while (g_hash_table_iter_next(&it, NULL, &value)) {

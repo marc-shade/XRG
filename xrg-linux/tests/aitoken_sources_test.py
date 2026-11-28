@@ -53,7 +53,16 @@ def run(home):
         INSERT INTO codex_usage VALUES (1,60,5);
     """)
     gemini = home / ".gemini/tmp/project/chats/session-active.jsonl"
-    record(gemini, {"tokens": {"input": 1, "output": 1, "total": 2}})
+    first = {"id": "first", "type": "gemini", "model": "gemini-test", "tokens": {"input": 1, "output": 1, "total": 2}}
+    record(gemini, {"kind":"session", "sessionId":"gemini-session"})
+    record(gemini, first)
+    record(gemini, dict(first, toolCalls=[]))
+    legacy_gemini = home / ".gemini/tmp/copy/chats/session-older.json"
+    legacy_gemini.parent.mkdir(parents=True)
+    legacy_gemini.write_text(json.dumps({"sessionId":"gemini-session", "messages":[first, dict(first, toolCalls=[])]}))
+    # A different session may independently use the same message ID.
+    unrelated = legacy_gemini.with_name("session-other.json")
+    unrelated.write_text(json.dumps({"sessionId":"different", "messages":[first]}))
     legacy = thread_files / "rollout-old.jsonl"
     record(legacy, {"type": "event_msg", "payload": {"type": "token_count", "info": {
         "total_token_usage": {"total_tokens": 300}}}})
@@ -69,17 +78,21 @@ def run(home):
             totals = tuple(int(v) for v in re.findall(r"=(\d+)", line))
             observations.append((rate, totals))
             if len(observations) == 1:
-                assert (rate, totals) == (0.0, (20,100,2,65,10)), observations
+                assert (rate, totals) == (0.0, (20,100,4,65,10)), observations
                 # One more output token on the same response. Ignore the repeated block
                 # and the partial line even though they are visible in the same read.
                 record(journal, claude("original", 4))
                 record(journal, claude("original", 4))
                 record(journal, claude("next", 1), newline=False)
             elif len(observations) == 2:
-                assert (rate, totals) == (6.0, (21,100,2,65,10)), observations
+                assert (rate, totals) == (6.0, (21,100,4,65,10)), observations
                 with journal.open("a") as file:
                     file.write("\n")
-                record(gemini, {"tokens": {"total": 4}})
+                record(gemini, dict(first, toolCalls=[]))
+                next_message = dict(first, id="second", tokens={"total": 3})
+                record(gemini, next_message)
+                record(gemini, dict(next_message, toolCalls=[]))
+                record(gemini, dict(next_message, tokens={"total": 4}, toolCalls=[]))
                 hermes.execute("UPDATE sessions SET output_tokens=output_tokens+2")
                 ollama.execute("UPDATE codex_usage SET output_tokens=output_tokens+3")
                 db.execute("UPDATE threads SET tokens_used=tokens_used+5 WHERE id='running'")
@@ -96,14 +109,14 @@ def run(home):
                 db.execute("INSERT INTO threads VALUES('import',9000,'/personal',0,NULL)")
             elif len(observations) == 3:
                 # 1 previous + 18 Claude + 13 Codex + 4 Gemini + 2 Hermes + 3 Ollama.
-                assert (rate, totals) == (246.0, (39,10122,6,68,12)), observations
+                assert (rate, totals) == (246.0, (39,10122,8,68,12)), observations
                 db.execute("DELETE FROM threads WHERE id='import'")
                 db.execute("UPDATE threads SET tokens_used=0 WHERE id='fork'")
             elif len(observations) == 4:
-                assert (rate, totals) == (246.0, (39,112,6,68,12)), observations
+                assert (rate, totals) == (246.0, (39,112,8,68,12)), observations
         assert process.wait() == 0
         assert len(observations) == 14
-        assert observations[-1] == (0.0, (39,112,6,68,12)), observations
+        assert observations[-1] == (0.0, (39,112,8,68,12)), observations
     print("Five sources: idle baseline, one-token rate, complete/duplicate rows, fork and WAL deltas, reset, idle decay passed.")
     hermes.close()
     ollama.close()

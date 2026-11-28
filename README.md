@@ -52,7 +52,7 @@ The macOS and Linux AI Tokens graphs show local clients’ reported token usage.
 - **Ollama Integration** - Show installed and loaded models, and measure Herdr local Codex usage
 - **Hermes Agent Tracking** - Per-model token breakdown and cost read straight from the Hermes state DB
 - **Zero Configuration** - Auto-detects installed AI tools, no setup required
-- **Live token gauge** - Shows newly reported tokens per second over the last ten seconds, or the elapsed interval at slower refresh settings. Returns to zero when idle.
+- **Live token gauge** - Shows newly reported tokens per second over the last ten seconds. On macOS, a longer configured refresh interval uses the elapsed time. Returns to zero when idle.
 - **Per-Provider Breakdown** - Color-coded visualization shows usage by provider (and per-model for Hermes)
 - **Background Parsing** - Incremental reads of Claude transcripts and read-only queries for Codex and Hermes
 
