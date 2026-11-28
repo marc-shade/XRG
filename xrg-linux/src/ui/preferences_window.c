@@ -840,25 +840,25 @@ static GtkWidget* create_aitoken_tab(XRGPreferencesWindow *win) {
     gtk_grid_attach(GTK_GRID(grid), label, 0, row++, 2, 1);
 
     /* Auto-detect */
-    win->aitoken_auto_detect_check = gtk_check_button_new_with_label("Auto-detect data sources (recommended)");
+    win->aitoken_auto_detect_check = gtk_check_button_new_with_label("Auto-detect unspecified Claude and Hermes paths");
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(win->aitoken_auto_detect_check), TRUE);
     gtk_grid_attach(GTK_GRID(grid), win->aitoken_auto_detect_check, 0, row++, 2, 1);
 
     /* JSONL path */
-    label = gtk_label_new("JSONL Path:");
+    label = gtk_label_new("Claude journals folder:");
     gtk_widget_set_halign(label, GTK_ALIGN_END);
     gtk_grid_attach(GTK_GRID(grid), label, 0, row, 1, 1);
     win->aitoken_jsonl_path_entry = gtk_entry_new();
-    gtk_entry_set_placeholder_text(GTK_ENTRY(win->aitoken_jsonl_path_entry), "~/.claude/projects/*/sessionid.jsonl");
+    gtk_entry_set_placeholder_text(GTK_ENTRY(win->aitoken_jsonl_path_entry), "~/.claude/projects");
     gtk_widget_set_hexpand(win->aitoken_jsonl_path_entry, TRUE);
     gtk_grid_attach(GTK_GRID(grid), win->aitoken_jsonl_path_entry, 1, row++, 1, 1);
 
     /* Database path */
-    label = gtk_label_new("Database Path:");
+    label = gtk_label_new("Hermes database:");
     gtk_widget_set_halign(label, GTK_ALIGN_END);
     gtk_grid_attach(GTK_GRID(grid), label, 0, row, 1, 1);
     win->aitoken_db_path_entry = gtk_entry_new();
-    gtk_entry_set_placeholder_text(GTK_ENTRY(win->aitoken_db_path_entry), "~/.claude/monitoring/claude_usage.db");
+    gtk_entry_set_placeholder_text(GTK_ENTRY(win->aitoken_db_path_entry), "~/.hermes/state.db");
     gtk_widget_set_hexpand(win->aitoken_db_path_entry, TRUE);
     gtk_grid_attach(GTK_GRID(grid), win->aitoken_db_path_entry, 1, row++, 1, 1);
 
@@ -1173,12 +1173,10 @@ static void load_preferences_to_ui(XRGPreferencesWindow *win) {
     gtk_combo_box_set_active(GTK_COMBO_BOX(win->aitoken_gemini_billing_combo), prefs->aitoken_gemini_billing_mode);
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(win->aitoken_show_model_breakdown_check), prefs->aitoken_show_model_breakdown);
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(win->aitoken_auto_detect_check), prefs->aitoken_auto_detect);
-    if (prefs->aitoken_jsonl_path) {
-        gtk_entry_set_text(GTK_ENTRY(win->aitoken_jsonl_path_entry), prefs->aitoken_jsonl_path);
-    }
-    if (prefs->aitoken_db_path) {
-        gtk_entry_set_text(GTK_ENTRY(win->aitoken_db_path_entry), prefs->aitoken_db_path);
-    }
+    gtk_entry_set_text(GTK_ENTRY(win->aitoken_jsonl_path_entry),
+                       prefs->aitoken_jsonl_path ? prefs->aitoken_jsonl_path : "");
+    gtk_entry_set_text(GTK_ENTRY(win->aitoken_db_path_entry),
+                       prefs->aitoken_db_path ? prefs->aitoken_db_path : "");
     if (prefs->aitoken_otel_endpoint) {
         gtk_entry_set_text(GTK_ENTRY(win->aitoken_otel_endpoint_entry), prefs->aitoken_otel_endpoint);
     }

@@ -48,6 +48,13 @@ typedef struct {
 } ProviderCostStats;
 
 typedef struct {
+    gdouble claude_known_usd;
+    ModelTokens claude_unpriced;
+    gdouble hermes_usd;
+} XRGReceiptCost;
+
+typedef struct {
+    XRGReceiptCost live_cost;       /* Costs associated with live receipts in this scan. */
     gchar *source_path;
     AITokenSource source_type;
     guint64 total_input_tokens;
@@ -141,6 +148,7 @@ void xrg_aitoken_collector_set_auto_detect(XRGAITokenCollector *collector, gbool
 
 /* Update methods */
 void xrg_aitoken_collector_update(XRGAITokenCollector *collector);
+gboolean xrg_aitoken_collector_is_ready(const XRGAITokenCollector *collector);
 /* Wait for source reads, for consumers without a GTK event loop. */
 void xrg_aitoken_collector_update_sync(XRGAITokenCollector *collector);
 

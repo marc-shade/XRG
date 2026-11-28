@@ -1,4 +1,5 @@
 #include "aitoken_sources.h"
+#include "aitoken_pricing.h"
 
 #include <glib/gstdio.h>
 #include <json-glib/json-glib.h>
@@ -7,7 +8,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+typedef enum { JOURNAL_CLAUDE, JOURNAL_CODEX, JOURNAL_GEMINI } Journal;
+
 typedef struct {
+    Journal kind;
+    ModelTokens high_water;
     dev_t device;
     ino_t inode;
     off_t offset;
@@ -21,6 +26,8 @@ typedef struct {
     GHashTable *models;
     gdouble cost;
     guint64 total;
+    dev_t device;
+    ino_t inode;
 } HermesDB;
 
 struct _XRGTokenSources {
@@ -32,6 +39,8 @@ struct _XRGTokenSources {
     ModelTokens claude;
     guint64 legacy_codex, gemini, ollama, live[RATE_COUNT];
     gboolean ollama_ready;
+    GStatBuf ollama_identity, codex_identity;
+    XRGReceiptCost scan_cost;
 };
 
 static GHashTable *new_table(GDestroyNotify free_value) {
@@ -148,7 +157,7 @@ static guint64 advance(guint64 current, guint64 previous) {
 }
 
 static void claude_row(XRGTokenSources *s, JsonObject *row, const gchar *path, off_t position,
-                       gboolean continuing) {
+                       gboolean continuing, gboolean revisiting) {
     JsonObject *message = object(row, "message");
     JsonObject *usage = object(message, "usage");
     if (!usage || g_strcmp0(string_member(row, "type"), "assistant"))
@@ -159,6 +168,7 @@ static void claude_row(XRGTokenSources *s, JsonObject *row, const gchar *path, o
     g_autofree gchar *key = id     ? g_strdup_printf("%s/%s", request ? request : "", id)
                             : uuid ? g_strdup(uuid)
                                    : g_strdup_printf("%s:%" G_GINT64_FORMAT, path, (gint64)position);
+    gboolean tracked_revision = revisiting && g_hash_table_contains(s->responses, key);
     ModelTokens *response = tokens_for(s->responses, key);
     guint64 input = advance(number(usage, "input_tokens") + number(usage, "cache_read_input_tokens") +
                                 number(usage, "cache_creation_input_tokens"),
@@ -186,14 +196,17 @@ static void claude_row(XRGTokenSources *s, JsonObject *row, const gchar *path, o
             s->current_model = g_strdup(model);
         }
     }
-    if (s->last_scan &&
-        (continuing || (stamp >= s->last_scan && stamp <= g_get_real_time() + G_USEC_PER_SEC))) {
+    if (s->last_scan && (continuing || tracked_revision ||
+                         (stamp >= s->last_scan && stamp <= g_get_real_time() + G_USEC_PER_SEC))) {
         s->live[RATE_INPUT] += input;
         s->live[RATE_OUTPUT] += output;
+        double input_price, output_price;
+        if (get_model_pricing(model, &input_price, &output_price))
+            s->scan_cost.claude_known_usd += calculate_token_cost(input, output, input_price, output_price);
+        else
+            add_tokens(&s->scan_cost.claude_unpriced, input, output);
     }
 }
-
-typedef enum { JOURNAL_CLAUDE, JOURNAL_CODEX, JOURNAL_GEMINI } Journal;
 
 typedef struct {
     guint64 input, output, total;
@@ -202,7 +215,7 @@ typedef struct {
 /* Identified messages contribute to the shared session/message index. Return the
    remaining anonymous tokens to the caller for per-file accounting. */
 static guint64 gemini_tokens(XRGTokenSources *s, JsonObject *row, FileCursor *cursor, const char *path,
-                             gboolean live) {
+                             gboolean live, gboolean revisiting) {
     JsonObject *usage = object(row, "tokens");
     if (!usage)
         return 0;
@@ -218,6 +231,8 @@ static guint64 gemini_tokens(XRGTokenSources *s, JsonObject *row, FileCursor *cu
         const char *session = cursor->gemini_session ? cursor->gemini_session : path;
         g_autofree gchar *key = g_strdup_printf("%zu:%s%s", strlen(session), session, id);
         GeminiReceipt *previous = g_hash_table_lookup(s->gemini_receipts, key);
+        if (previous && revisiting && s->last_scan)
+            live = TRUE;
         if (!previous) {
             previous = g_new0(GeminiReceipt, 1);
             g_hash_table_insert(s->gemini_receipts, g_steal_pointer(&key), previous);
@@ -248,12 +263,23 @@ static void read_file(XRGTokenSources *s, Journal kind, const char *path, const 
         return;
     if (!cursor) {
         cursor = g_new0(FileCursor, 1);
+        cursor->kind = kind;
         g_hash_table_insert(s->files, g_strdup(path), cursor);
     }
     gboolean jsonl = g_str_has_suffix(path, ".jsonl");
-    gboolean continuing = same && st->st_size >= cursor->offset;
+    guint64 previous_file_tokens = cursor->cumulative;
+    gboolean continuing = same && st->st_size > cursor->offset;
+    gboolean codex_revision = kind == JOURNAL_CODEX && same && !continuing;
     if (!continuing) {
         cursor->offset = 0;
+        if (kind == JOURNAL_CODEX) {
+            s->legacy_codex -= cursor->cumulative;
+            cursor->cumulative = 0;
+            cursor->high_water = (ModelTokens){0};
+            g_clear_pointer(&cursor->model, g_free);
+            if (cursor->models)
+                g_hash_table_remove_all(cursor->models);
+        }
         if (kind == JOURNAL_GEMINI && jsonl) {
             s->gemini -= cursor->cumulative;
             cursor->cumulative = 0;
@@ -288,7 +314,7 @@ static void read_file(XRGTokenSources *s, Journal kind, const char *path, const 
                 continue;
             JsonObject *row = json_node_get_object(node);
             gboolean fresh = row_time(row) >= s->last_scan;
-            guint64 tokens = gemini_tokens(s, row, cursor, path, s->last_scan && (same || fresh));
+            guint64 tokens = gemini_tokens(s, row, cursor, path, s->last_scan && (same || fresh), same);
             total += tokens;
             if (row_time(row) >= s->last_scan)
                 recent += tokens;
@@ -327,7 +353,7 @@ static void read_file(XRGTokenSources *s, Journal kind, const char *path, const 
         if (!row)
             continue;
         if (kind == JOURNAL_CLAUDE) {
-            claude_row(s, row, path, start, continuing);
+            claude_row(s, row, path, start, continuing, same);
             continue;
         }
         gboolean live = s->last_scan && (continuing || row_time(row) >= s->last_scan);
@@ -335,7 +361,7 @@ static void read_file(XRGTokenSources *s, Journal kind, const char *path, const 
             const char *session = string_member(row, "sessionId");
             if (session && !cursor->gemini_session)
                 cursor->gemini_session = g_strdup(session);
-            guint64 tokens = gemini_tokens(s, row, cursor, path, live);
+            guint64 tokens = gemini_tokens(s, row, cursor, path, live, same);
             s->gemini += tokens;
             cursor->cumulative += tokens;
             if (live)
@@ -359,12 +385,12 @@ static void read_file(XRGTokenSources *s, Journal kind, const char *path, const 
                 total = number(usage, "input_tokens") + number(usage, "output_tokens");
             guint64 delta = advance(total, cursor->cumulative);
             s->legacy_codex += delta;
-            if (cursor->model && usage) {
-                ModelTokens *mt = tokens_for(cursor->models, cursor->model);
-                mt->input_tokens = number(usage, "input_tokens");
-                mt->output_tokens = number(usage, "output_tokens");
-            }
-            if (live) {
+            guint64 input_delta = advance(number(usage, "input_tokens"), cursor->high_water.input_tokens);
+            guint64 output_delta = advance(number(usage, "output_tokens"), cursor->high_water.output_tokens);
+            if (cursor->model)
+                add_tokens(tokens_for(cursor->models, cursor->model), input_delta, output_delta);
+            add_tokens(&cursor->high_water, input_delta, output_delta);
+            if (live && !codex_revision) {
                 JsonObject *turn = object(payload, "usage");
                 if (!turn)
                     turn = object(info, "last_token_usage");
@@ -373,6 +399,8 @@ static void read_file(XRGTokenSources *s, Journal kind, const char *path, const 
             cursor->cumulative = MAX(cursor->cumulative, total);
         }
     }
+    if (codex_revision && s->last_scan)
+        s->live[RATE_CODEX] += advance(cursor->cumulative, previous_file_tokens);
     free(line);
     fclose(file);
 }
@@ -409,13 +437,27 @@ static void scan_tree(XRGTokenSources *s, Journal kind, const char *dir, guint d
     }
 }
 
-static guint64 new_thread_tokens(const char *path, const char *root, const char *thread, guint64 limit) {
-    if (!path || !g_path_is_absolute(path) || !personal(path) || !g_str_has_prefix(path, root) ||
+typedef struct {
+    guint64 tokens, pending_birth;
+    gint64 birth_watermark;
+} CodexThread;
+
+static gboolean new_thread_tokens(const char *path, const char *root, const char *thread, guint64 limit,
+                                  gint64 birth_watermark, guint64 *owned) {
+    if (!path || !*path)
+        return FALSE;
+    if (!g_path_is_absolute(path) || !personal(path) || !g_str_has_prefix(path, root) ||
         path[strlen(root)] != G_DIR_SEPARATOR || strstr(path, "/../"))
-        return 0;
+        return TRUE;
+    GStatBuf st;
+    if (g_stat(path, &st))
+        return FALSE;
+    if (!S_ISREG(st.st_mode))
+        return TRUE;
     FILE *file = g_fopen(path, "r");
     if (!file)
-        return 0;
+        return FALSE;
+    gboolean identified = FALSE;
     g_autoptr(JsonParser) parser = json_parser_new();
     g_autoptr(GHashTable) seen = new_table(NULL);
     gchar *line = NULL;
@@ -430,6 +472,8 @@ static guint64 new_thread_tokens(const char *path, const char *root, const char 
         JsonObject *row = parsed_object(parser, line, n);
         JsonObject *payload = object(row, "payload");
         const char *type = string_member(row, "type");
+        if (!g_strcmp0(type, "session_meta") && !g_strcmp0(thread, string_member(payload, "id")))
+            identified = TRUE;
         if (!g_strcmp0(type, "session_meta") && !g_strcmp0(thread, string_member(payload, "id")) &&
             !string_member(payload, "forked_from_id") && !string_member(payload, "parent_thread_id")) {
             result = limit;
@@ -437,22 +481,29 @@ static guint64 new_thread_tokens(const char *path, const char *root, const char 
         }
         if (g_strcmp0(type, "token_usage_record") || g_strcmp0(thread, string_member(payload, "thread_id")))
             continue;
+        /* A delayed rollout can already contain receipts for later counter
+           increments that the SQLite reader measured independently. */
+        guint64 cumulative = number(object(payload, "thread_token_usage"), "total_tokens");
+        if (cumulative > limit || (!cumulative && row_time(row) > birth_watermark))
+            continue;
         const char *id = string_member(payload, "response_id");
         if (id && g_hash_table_add(seen, g_strdup(id)))
             result += number(object(payload, "usage"), "total_tokens");
     }
+    gboolean complete = !ferror(file) && (identified || result > 0);
     free(line);
     fclose(file);
-    return MIN(result, limit);
+    *owned = complete ? MIN(result, limit) : 0;
+    return complete;
 }
 
 static const char *thread_query =
     "SELECT id,tokens_used,created_at,rollout_path FROM threads WHERE instr(lower(cwd),'cfgi')=0";
 
-static char *find_codex_db(const char *dir) {
+static char *find_codex_db(const char *dir, const char *selected) {
     g_autoptr(GDir) files = g_dir_open(dir, 0, NULL);
     if (!files)
-        return NULL;
+        return g_strdup(selected);
     const char *name;
     gint best = -1;
     char *found = NULL;
@@ -464,8 +515,10 @@ static char *find_codex_db(const char *dir) {
         g_autofree char *path = g_build_filename(dir, name, NULL);
         sqlite3 *db = NULL;
         sqlite3_stmt *stmt = NULL;
-        if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
-            sqlite3_prepare_v2(db, thread_query, -1, &stmt, NULL) == SQLITE_OK) {
+        /* A locked or busy database that was already validated remains selected. */
+        if (!g_strcmp0(selected, path) ||
+            (sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+             sqlite3_prepare_v2(db, thread_query, -1, &stmt, NULL) == SQLITE_OK)) {
             best = version;
             g_free(found);
             found = g_strdup(path);
@@ -477,8 +530,13 @@ static char *find_codex_db(const char *dir) {
 }
 
 static guint64 read_threads(XRGTokenSources *s, const char *sessions) {
+    gint64 watermark = g_get_real_time(); /* SQLite may pin its WAL snapshot on the first step. */
     sqlite3 *db = NULL;
     sqlite3_stmt *stmt = NULL;
+    GStatBuf identity;
+    gboolean have_identity = g_stat(s->codex_db, &identity) == 0;
+    gboolean same_snapshot = have_identity && s->threads && s->codex_identity.st_dev == identity.st_dev &&
+                             s->codex_identity.st_ino == identity.st_ino;
     int rc = sqlite3_open_v2(s->codex_db, &db, SQLITE_OPEN_READONLY, NULL);
     if (rc == SQLITE_OK) {
         const char *with_model = "SELECT id,tokens_used,created_at,rollout_path,model FROM threads WHERE "
@@ -501,16 +559,27 @@ static guint64 read_threads(XRGTokenSources *s, const char *sessions) {
                 if (model)
                     add_tokens(tokens_for(models, model), value, 0);
             }
-            guint64 *prior = s->threads ? g_hash_table_lookup(s->threads, id) : NULL;
-            if (prior && s->last_db_read)
-                increase += advance(value, *prior);
-            else if (s->threads && s->last_db_read && value &&
-                     sqlite3_column_int64(stmt, 2) >= s->last_db_read / G_USEC_PER_SEC) {
-                const char *path = (const char *)sqlite3_column_text(stmt, 3);
-                increase += new_thread_tokens(path, sessions, id, value);
+            CodexThread *prior = same_snapshot ? g_hash_table_lookup(s->threads, id) : NULL;
+            CodexThread *entry = g_new0(CodexThread, 1);
+            entry->tokens = value;
+            if (prior) {
+                increase += advance(value, prior->tokens);
+                entry->pending_birth = MIN(prior->pending_birth, value);
+                entry->birth_watermark = prior->birth_watermark;
+            } else if (same_snapshot && value &&
+                       sqlite3_column_int64(stmt, 2) >= s->last_db_read / G_USEC_PER_SEC) {
+                entry->pending_birth = value;
+                entry->birth_watermark = watermark;
             }
-            guint64 *entry = g_new(guint64, 1);
-            *entry = value;
+            if (entry->pending_birth) {
+                const char *path = (const char *)sqlite3_column_text(stmt, 3);
+                guint64 owned = 0;
+                if (new_thread_tokens(path, sessions, id, entry->pending_birth, entry->birth_watermark,
+                                      &owned)) {
+                    increase += owned;
+                    entry->pending_birth = 0;
+                }
+            }
             g_hash_table_insert(next, g_strdup(id), entry);
         }
     sqlite3_finalize(stmt);
@@ -521,9 +590,9 @@ static guint64 read_threads(XRGTokenSources *s, const char *sessions) {
         s->threads = g_steal_pointer(&next);
         g_hash_table_unref(s->codex_models);
         s->codex_models = g_steal_pointer(&models);
-        s->last_db_read = g_get_real_time();
-    } else {
-        s->last_db_read = 0; /* The next successful read establishes a new baseline. */
+        s->last_db_read = watermark;
+        if (have_identity)
+            s->codex_identity = identity;
     }
     guint64 total = 0;
     if (s->threads) {
@@ -531,7 +600,7 @@ static guint64 read_threads(XRGTokenSources *s, const char *sessions) {
         gpointer value;
         g_hash_table_iter_init(&it, s->threads);
         while (g_hash_table_iter_next(&it, NULL, &value))
-            total += *(guint64 *)value;
+            total += ((CodexThread *)value)->tokens;
     }
     return total;
 }
@@ -566,10 +635,15 @@ static HermesDB *read_hermes_db(const char *path) {
 
 static void add_hermes(XRGTokenSources *s, AITokenStats *stats, const char *path) {
     HermesDB *prior = g_hash_table_lookup(s->hermes, path);
-    HermesDB *db = read_hermes_db(path);
+    GStatBuf identity;
+    HermesDB *db = g_stat(path, &identity) == 0 ? read_hermes_db(path) : NULL;
     if (db) {
-        if (prior)
-            s->live[RATE_HERMES] += advance(db->total, prior->total);
+        db->device = identity.st_dev;
+        db->inode = identity.st_ino;
+        if (prior && db->device == prior->device && db->inode == prior->inode && db->total > prior->total) {
+            s->live[RATE_HERMES] += db->total - prior->total;
+            s->scan_cost.hermes_usd += MAX(0.0, db->cost - prior->cost);
+        }
         g_hash_table_replace(s->hermes, g_strdup(path), db);
     } else {
         db = prior;
@@ -595,9 +669,10 @@ static void read_ollama(XRGTokenSources *s) {
     g_autofree char *shared = g_build_filename(g_get_home_dir(), "Library", "Caches", "herdr-control",
                                                "local-model-usage.sqlite3", NULL);
     const char *path = g_file_test(cache, G_FILE_TEST_IS_REGULAR) ? cache : shared;
-    if (!g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
+    GStatBuf identity;
+    if (g_stat(path, &identity) || !S_ISREG(identity.st_mode)) {
         s->ollama = 0;
-        s->ollama_ready = TRUE;
+        s->ollama_ready = FALSE;
         return;
     }
     sqlite3 *db = NULL;
@@ -609,12 +684,12 @@ static void read_ollama(XRGTokenSources *s) {
     if (rc == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW) {
         guint64 current =
             MAX(0, sqlite3_column_int64(stmt, 0)) + (guint64)MAX(0, sqlite3_column_int64(stmt, 1));
-        if (s->ollama_ready)
+        if (s->ollama_ready && identity.st_dev == s->ollama_identity.st_dev &&
+            identity.st_ino == s->ollama_identity.st_ino)
             s->live[RATE_OLLAMA] += advance(current, s->ollama);
         s->ollama = current;
         s->ollama_ready = TRUE;
-    } else {
-        s->ollama_ready = FALSE;
+        s->ollama_identity = identity;
     }
     sqlite3_finalize(stmt);
     sqlite3_close(db);
@@ -623,11 +698,12 @@ static void read_ollama(XRGTokenSources *s) {
 void xrg_token_sources_read(XRGTokenSources *s, const char *claude_path, const char *hermes_path,
                             gboolean auto_detect, AITokenStats *stats, guint64 live[RATE_COUNT]) {
     gint64 scan_start = g_get_real_time();
+    s->scan_cost = (XRGReceiptCost){0};
     stats->model_tokens = new_table(g_free);
     stats->hermes_model_tokens = new_table(g_free);
     const char *home = g_get_home_dir();
     g_autofree char *detected = NULL;
-    if (auto_detect) {
+    if (auto_detect && (!claude_path || !*claude_path)) {
         const char *paths[] = {".claude/projects", ".config/claude/projects", ".anthropic/projects"};
         for (guint i = 0; i < G_N_ELEMENTS(paths); i++) {
             detected = g_build_filename(home, paths[i], NULL);
@@ -637,7 +713,7 @@ void xrg_token_sources_read(XRGTokenSources *s, const char *claude_path, const c
         }
         claude_path = detected;
     }
-    if (claude_path) {
+    if (claude_path && *claude_path) {
         scan_tree(s, JOURNAL_CLAUDE, claude_path, 0);
         stats->source_type = AITOKEN_SOURCE_JSONL;
         stats->source_path = g_strdup(claude_path);
@@ -663,7 +739,9 @@ void xrg_token_sources_read(XRGTokenSources *s, const char *claude_path, const c
     g_autofree char *sessions = g_build_filename(root, "sessions", NULL);
     if (!s->codex_db || !g_file_test(s->codex_db, G_FILE_TEST_IS_REGULAR) ||
         scan_start - s->last_schema_check >= 60 * G_USEC_PER_SEC) {
-        g_autofree char *current = find_codex_db(root);
+        const char *selected =
+            s->codex_db && g_file_test(s->codex_db, G_FILE_TEST_IS_REGULAR) ? s->codex_db : NULL;
+        g_autofree char *current = find_codex_db(root, selected);
         if (g_strcmp0(current, s->codex_db)) {
             g_free(s->codex_db);
             s->codex_db = g_steal_pointer(&current);
@@ -689,15 +767,16 @@ void xrg_token_sources_read(XRGTokenSources *s, const char *claude_path, const c
     g_hash_table_iter_init(&it, s->files);
     while (g_hash_table_iter_next(&it, NULL, &value)) {
         FileCursor *cursor = value;
-        if (cursor->models)
+        if (cursor->models && (cursor->kind != JOURNAL_CODEX || !s->codex_db))
             merge_models(stats->model_tokens, cursor->models);
     }
 
     g_autofree char *hermes = g_build_filename(home, ".hermes", "state.db", NULL);
-    const char *default_db = auto_detect ? hermes : hermes_path;
+    gboolean explicit_hermes = hermes_path && *hermes_path;
+    const char *default_db = explicit_hermes ? hermes_path : auto_detect ? hermes : NULL;
     if (default_db && g_file_test(default_db, G_FILE_TEST_IS_REGULAR))
         add_hermes(s, stats, default_db);
-    if (auto_detect) {
+    if (auto_detect && !explicit_hermes) {
         g_autofree char *profiles = g_build_filename(home, ".hermes", "profiles", NULL);
         g_autoptr(GDir) dir = g_dir_open(profiles, 0, NULL);
         const char *name;
@@ -724,5 +803,6 @@ void xrg_token_sources_read(XRGTokenSources *s, const char *claude_path, const c
     stats->total_tokens = stats->claude_tokens + stats->codex_tokens + stats->gemini_tokens +
                           stats->hermes_tokens + stats->ollama_tokens;
     memcpy(live, s->live, sizeof(s->live));
+    stats->live_cost = s->scan_cost;
     s->last_scan = scan_start;
 }

@@ -749,6 +749,22 @@ static void apply_module_visibility(AppState *state) {
     gtk_widget_set_visible(state->tpu_box, state->prefs->show_tpu);
 }
 
+static gchar *source_path(const gchar *path) {
+    if (!path || !*path)
+        return NULL;
+    if (g_str_has_prefix(path, "~/"))
+        return g_build_filename(g_get_home_dir(), path + 2, NULL);
+    return g_strdup(path);
+}
+
+static void apply_aitoken_sources(AppState *state) {
+    g_autofree gchar *claude = source_path(state->prefs->aitoken_jsonl_path);
+    g_autofree gchar *hermes = source_path(state->prefs->aitoken_db_path);
+    xrg_aitoken_collector_set_jsonl_path(state->aitoken_collector, claude);
+    xrg_aitoken_collector_set_db_path(state->aitoken_collector, hermes);
+    xrg_aitoken_collector_set_auto_detect(state->aitoken_collector, state->prefs->aitoken_auto_detect);
+}
+
 /**
  * Application activation (create window and initialize)
  */
@@ -779,6 +795,7 @@ static void on_activate(GtkApplication *app, gpointer user_data) {
     state->battery_collector = xrg_battery_collector_new();
     state->sensors_collector = xrg_sensors_collector_new();
     state->aitoken_collector = xrg_aitoken_collector_new(200);
+    apply_aitoken_sources(state);
     state->process_collector = xrg_process_collector_new(10);  /* Top 10 processes */
     state->tpu_collector = xrg_tpu_collector_new(200);  /* TPU/Coral monitoring */
 
@@ -2111,7 +2128,7 @@ static gboolean on_aitoken_motion_notify(GtkWidget *widget, GdkEventMotion *even
 
     XRGDataset *usage = xrg_aitoken_collector_get_total_dataset(state->aitoken_collector);
     gint count = xrg_dataset_get_count(usage);
-    if (!count) {
+    if (!xrg_aitoken_collector_is_ready(state->aitoken_collector) || !count) {
         gtk_widget_set_tooltip_text(widget, "AI Tokens: Waiting for data...");
         return FALSE;
     }
@@ -2809,7 +2826,8 @@ static gboolean on_draw_aitoken(GtkWidget *widget, cairo_t *cr, gpointer user_da
     cairo_rectangle(cr, 0.5, 0.5, width - 1, height - 1);
     cairo_stroke(cr);
 
-    gint text_width = xrg_aitoken_draw_plot(cr, state->prefs, state->aitoken_collector, width, height);
+    gboolean ready = xrg_aitoken_collector_is_ready(state->aitoken_collector);
+    gint text_width = ready ? xrg_aitoken_draw_plot(cr, state->prefs, state->aitoken_collector, width, height) : width;
     cairo_save(cr);
     cairo_rectangle(cr, 0, 0, text_width, height);
     cairo_clip(cr);
@@ -2819,6 +2837,13 @@ static gboolean on_draw_aitoken(GtkWidget *widget, cairo_t *cr, gpointer user_da
     cairo_set_source_rgba(cr, text_color->red, text_color->green, text_color->blue, text_color->alpha);
     cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
     cairo_set_font_size(cr, 10.0);
+
+    if (!ready) {
+        cairo_move_to(cr, 5, MIN(15, height - 2));
+        cairo_show_text(cr, "AI Tokens: Waiting for data...");
+        cairo_restore(cr);
+        return FALSE;
+    }
 
     gdouble tokens_per_min = xrg_aitoken_collector_get_tokens_per_minute(state->aitoken_collector);
     guint64 total_tokens = xrg_aitoken_collector_get_total_tokens(state->aitoken_collector);
@@ -4646,6 +4671,7 @@ static void on_window_destroy(GtkWidget *widget, gpointer user_data) {
  */
 static void on_preferences_applied(gpointer user_data) {
     AppState *state = (AppState *)user_data;
+    apply_aitoken_sources(state);
 
     /* Update window properties */
     gtk_widget_set_opacity(state->window, state->prefs->window_opacity);

@@ -4,6 +4,7 @@
  * Tests all collectors without GTK for debugging and verification.
  * Usage: xrg-cli-test [options]
  *   -l, --loop        Run continuously with 1-second updates
+ *       --step        Take the next loop sample on a newline from stdin
  *   -n, --iterations  Number of iterations (default: 1, 0 = infinite)
  *   -v, --verbose     Verbose output with all metrics
  *   -m, --module      Test specific module
@@ -469,6 +470,7 @@ static void print_usage(const char *prog) {
     printf("Usage: %s [options]\n", prog);
     printf("\nOptions:\n");
     printf("  -l, --loop         Run continuously with 1-second updates\n");
+    printf("      --step         Take the next loop sample on a newline from stdin\n");
     printf("  -n, --iterations N Number of iterations (default: 1, 0 = infinite)\n");
     printf("  -v, --verbose      Verbose output with all metrics\n");
     printf("  -m, --module NAME  Test specific module:\n");
@@ -485,6 +487,7 @@ static void print_usage(const char *prog) {
 
 int main(int argc, char *argv[]) {
     gboolean loop = FALSE;
+    gboolean step = FALSE;
     gboolean verbose = FALSE;
     gint iterations = 1;
     const gchar *module = NULL;
@@ -496,6 +499,9 @@ int main(int argc, char *argv[]) {
             return 0;
         } else if (strcmp(argv[i], "-l") == 0 || strcmp(argv[i], "--loop") == 0) {
             loop = TRUE;
+        } else if (strcmp(argv[i], "--step") == 0) {
+            loop = TRUE;
+            step = TRUE;
         } else if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--verbose") == 0) {
             verbose = TRUE;
         } else if ((strcmp(argv[i], "-n") == 0 || strcmp(argv[i], "--iterations") == 0) && i + 1 < argc) {
@@ -560,7 +566,13 @@ int main(int argc, char *argv[]) {
         iteration++;
 
         if (loop && running && (iterations == 0 || iteration < iterations)) {
-            sleep(1);
+            if (step) {
+                fflush(stdout);
+                if (getchar() != '\n')
+                    break;
+            } else {
+                sleep(1);
+            }
         }
 
     } while (loop && running && (iterations == 0 || iteration < iterations));

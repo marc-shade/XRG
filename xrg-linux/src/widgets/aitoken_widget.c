@@ -125,7 +125,8 @@ static void aitoken_widget_draw(XRGBaseWidget *base, cairo_t *cr, int width, int
     cairo_rectangle(cr, 0.5, 0.5, width - 1, height - 1);
     cairo_stroke(cr);
 
-    gint text_width = xrg_aitoken_draw_plot(cr, prefs, widget->collector, width, height);
+    gboolean ready = xrg_aitoken_collector_is_ready(widget->collector);
+    gint text_width = ready ? xrg_aitoken_draw_plot(cr, prefs, widget->collector, width, height) : width;
     cairo_save(cr);
     cairo_rectangle(cr, 0, 0, text_width, height);
     cairo_clip(cr);
@@ -135,6 +136,13 @@ static void aitoken_widget_draw(XRGBaseWidget *base, cairo_t *cr, int width, int
     cairo_set_source_rgba(cr, text_color->red, text_color->green, text_color->blue, text_color->alpha);
     cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
     cairo_set_font_size(cr, 10.0);
+
+    if (!ready) {
+        cairo_move_to(cr, 5, MIN(15, height - 2));
+        cairo_show_text(cr, "AI Tokens: Waiting for data...");
+        cairo_restore(cr);
+        return;
+    }
 
     gdouble tokens_per_min = xrg_aitoken_collector_get_tokens_per_minute(widget->collector);
     guint64 total_tokens = xrg_aitoken_collector_get_total_tokens(widget->collector);
@@ -302,6 +310,9 @@ static gchar* aitoken_widget_tooltip(XRGBaseWidget *base, int x, int y) {
     (void)x; (void)y;
     XRGAITokenWidget *widget = (XRGAITokenWidget *)base;
     XRGPreferences *prefs = base->prefs;
+
+    if (!xrg_aitoken_collector_is_ready(widget->collector))
+        return g_strdup("AI Tokens: Waiting for data...");
 
     guint64 total_tokens = xrg_aitoken_collector_get_total_tokens(widget->collector);
     guint64 input_tokens = xrg_aitoken_collector_get_input_tokens(widget->collector);

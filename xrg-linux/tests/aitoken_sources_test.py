@@ -66,8 +66,8 @@ def run(home):
     legacy = thread_files / "rollout-old.jsonl"
     record(legacy, {"type": "event_msg", "payload": {"type": "token_count", "info": {
         "total_token_usage": {"total_tokens": 300}}}})
-    with subprocess.Popen([sys.argv[1], "-m", "aitoken", "-l", "-n", "14"], env=env,
-                          stdout=subprocess.PIPE, text=True) as process:
+    with subprocess.Popen([sys.argv[1], "-m", "aitoken", "--step", "-n", "5"], env=env,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as process:
         observations = []
         rate = None
         for line in process.stdout:
@@ -114,8 +114,13 @@ def run(home):
                 db.execute("UPDATE threads SET tokens_used=0 WHERE id='fork'")
             elif len(observations) == 4:
                 assert (rate, totals) == (246.0, (39,112,8,68,12)), observations
-        assert process.wait() == 0
-        assert len(observations) == 14
+                # Only this step needs wall-clock time to expire the ten-second rate window.
+                time.sleep(10.1)
+            if len(observations) < 5:
+                process.stdin.write("\n")
+                process.stdin.flush()
+        assert process.wait(timeout=5) == 0
+        assert len(observations) == 5
         assert observations[-1] == (0.0, (39,112,8,68,12)), observations
     print("Five sources: idle baseline, one-token rate, complete/duplicate rows, fork and WAL deltas, reset, idle decay passed.")
     hermes.close()

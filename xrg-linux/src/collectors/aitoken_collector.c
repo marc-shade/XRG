@@ -10,13 +10,15 @@
 typedef struct {
     gint64 when;
     guint64 delta[RATE_COUNT];
+    XRGReceiptCost cost;
 } TokenSample;
 
 typedef struct _XRGTokenMonitor {
     XRGTokenSources *sources;
     GThread *worker;
     gint finished;
-    gboolean initialized;
+    gboolean initialized, has_snapshot;
+    gint64 last_scan_started;
     GQueue samples;
     guint64 counters[RATE_COUNT], snapshot[RATE_COUNT];
     AITokenStats result;
@@ -136,13 +138,14 @@ static gpointer read_sources(gpointer data) {
 
 static void start_read(XRGAITokenCollector *collector) {
     XRGTokenMonitor *m = collector->monitor;
-    if (m->initialized &&
+    if (m->has_snapshot &&
         (m->auto_detect != collector->auto_detect ||
          g_strcmp0(m->claude_path, collector->jsonl_path) ||
          g_strcmp0(m->hermes_path, collector->db_path))) {
         xrg_token_sources_free(m->sources);
         m->sources = xrg_token_sources_new();
         m->initialized = FALSE;
+        m->has_snapshot = FALSE;
         g_queue_clear_full(&m->samples, g_free);
     }
     g_free(m->claude_path);
@@ -151,6 +154,7 @@ static void start_read(XRGAITokenCollector *collector) {
     m->hermes_path = g_strdup(collector->db_path);
     m->auto_detect = collector->auto_detect;
     g_atomic_int_set(&m->finished, FALSE);
+    m->last_scan_started = g_get_monotonic_time();
     m->worker = g_thread_new("xrg-token-usage", read_sources, m);
 }
 
@@ -166,7 +170,7 @@ static void record_rates(XRGAITokenCollector *collector, gboolean received) {
         m->initialized = FALSE;
     }
     if (received) {
-        TokenSample sample = {.when = now};
+        TokenSample sample = {.when = now, .cost = collector->stats.live_cost};
         gboolean changed = FALSE;
         for (guint i = 0; i < RATE_COUNT; i++) {
             if (m->initialized && continuous && m->snapshot[i] > m->counters[i]) {
@@ -181,6 +185,7 @@ static void record_rates(XRGAITokenCollector *collector, gboolean received) {
             g_queue_push_tail(&m->samples, entry);
         }
         m->initialized = TRUE;
+        m->has_snapshot = TRUE;
     }
     while (m->samples.head && now - ((TokenSample *)m->samples.head->data)->when >= window)
         g_free(g_queue_pop_head(&m->samples));
@@ -205,8 +210,9 @@ static void record_rates(XRGAITokenCollector *collector, gboolean received) {
 
 static void collect(XRGAITokenCollector *collector, gboolean wait) {
     XRGTokenMonitor *m = collector->monitor;
-    if (!m->worker) start_read(collector);
-    gboolean received = wait || g_atomic_int_get(&m->finished);
+    if (!m->worker && (wait || !m->last_scan_started || g_get_monotonic_time()-m->last_scan_started >= G_USEC_PER_SEC))
+        start_read(collector);
+    gboolean received = m->worker && (wait || g_atomic_int_get(&m->finished));
     if (received) {
         g_thread_join(m->worker);
         m->worker = NULL;
@@ -216,7 +222,12 @@ static void collect(XRGAITokenCollector *collector, gboolean wait) {
         collector->hermes_cost.total_cost = collector->stats.hermes_cost_usd;
     }
     record_rates(collector, received);
-    if (received && !wait) start_read(collector);
+    if (received && !wait && g_get_monotonic_time() - m->last_scan_started >= G_USEC_PER_SEC)
+        start_read(collector);
+}
+
+gboolean xrg_aitoken_collector_is_ready(const XRGAITokenCollector *collector) {
+    return collector && collector->monitor->has_snapshot;
 }
 
 void xrg_aitoken_collector_update(XRGAITokenCollector *collector) {
@@ -545,7 +556,23 @@ void xrg_aitoken_collector_update_costs(XRGAITokenCollector *collector,
     g_return_if_fail(collector != NULL);
     g_return_if_fail(prefs != NULL);
 
-    gdouble prev_total_cost = collector->total_cost_usd;
+    /* Price just the same trailing, baselined receipts used by the token graph.
+       A redraw can reprice the window but cannot consume a sample. */
+    XRGReceiptCost window = {0};
+    guint64 codex_activity = 0, gemini_activity = 0;
+    for (GList *node = collector->monitor->samples.head; node; node = node->next) {
+        TokenSample *sample = node->data;
+        window.claude_known_usd += sample->cost.claude_known_usd;
+        window.claude_unpriced.input_tokens += sample->cost.claude_unpriced.input_tokens;
+        window.claude_unpriced.output_tokens += sample->cost.claude_unpriced.output_tokens;
+        window.hermes_usd += sample->cost.hermes_usd;
+        codex_activity += sample->delta[RATE_CODEX];
+        gemini_activity += sample->delta[RATE_GEMINI];
+    }
+    double window_cost = window.hermes_usd;
+    collector->claude_cost.total_cost = 0;
+    collector->codex_cost.total_cost = 0;
+    collector->gemini_cost.total_cost = 0;
 
     /* Calculate Claude costs */
     if (prefs->aitoken_claude_billing_mode == XRG_AITOKEN_BILLING_API) {
@@ -555,6 +582,8 @@ void xrg_aitoken_collector_update_costs(XRGAITokenCollector *collector,
         gdouble output_price = prefs->aitoken_use_custom_pricing ?
             prefs->aitoken_claude_output_price : 0.015;
 
+        window_cost += window.claude_known_usd + calculate_token_cost(
+            window.claude_unpriced.input_tokens, window.claude_unpriced.output_tokens, input_price, output_price);
         /* If we have per-model tokens, use model-specific pricing */
         if (collector->stats.claude_models && g_hash_table_size(collector->stats.claude_models) > 0) {
             collector->claude_cost.total_cost = 0.0;
@@ -599,6 +628,7 @@ void xrg_aitoken_collector_update_costs(XRGAITokenCollector *collector,
         guint64 estimated_input = collector->stats.codex_tokens / 2;
         guint64 estimated_output = collector->stats.codex_tokens - estimated_input;
 
+        window_cost += calculate_token_cost(codex_activity/2, codex_activity-codex_activity/2, input_price, output_price);
         collector->codex_cost.total_cost = calculate_token_cost(
             estimated_input, estimated_output,
             input_price, output_price);
@@ -615,6 +645,7 @@ void xrg_aitoken_collector_update_costs(XRGAITokenCollector *collector,
         guint64 estimated_input = collector->stats.gemini_tokens / 2;
         guint64 estimated_output = collector->stats.gemini_tokens - estimated_input;
 
+        window_cost += calculate_token_cost(gemini_activity/2, gemini_activity-gemini_activity/2, input_price, output_price);
         collector->gemini_cost.total_cost = calculate_token_cost(
             estimated_input, estimated_output,
             input_price, output_price);
@@ -630,15 +661,7 @@ void xrg_aitoken_collector_update_costs(XRGAITokenCollector *collector,
                                 collector->gemini_cost.total_cost +
                                 collector->hermes_cost.total_cost;
 
-    /* Calculate cost rate ($/minute) */
-    gdouble cost_delta = collector->total_cost_usd - prev_total_cost;
-    if (cost_delta > 0) {
-        /* Smooth the rate over time */
-        collector->cost_rate_per_minute = collector->cost_rate_per_minute * 0.8 +
-                                          cost_delta * 12.0 * 0.2;  /* 5-sec updates = 12/min */
-    } else {
-        collector->cost_rate_per_minute *= 0.9;  /* Decay when no new cost */
-    }
+    collector->cost_rate_per_minute = window_cost * 6.0; /* Ten-second window. */
 
     /* Check for alerts */
     gboolean should_alert = FALSE;
