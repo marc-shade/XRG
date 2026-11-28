@@ -15,8 +15,10 @@ Cooling Pad Overview** to return to the existing sensor selections.
   do not establish a CPU/GPU core map. Duplicate sensor names retain the hottest
   reading instead of whichever service was enumerated last.
 - **Mac fan 1/2** are real SMC actual-speed readings, ordered by sensor key.
-- **Pad cmd** is an acknowledged command from the controller. It is not measured
-  RPM. Disconnected, stopped and stale feeds replace the number with a status.
+- **Pad target** shows the most recent acknowledged fan command in rpm while
+  the controller is connected and its feed is fresh. **Pad actual** appears
+  only when the feed supplies an independent blade-speed sample. This Razer
+  pad supplies an acknowledgement. The menu also lists measurement availability.
 - **Pad state** shows the controller's connection/operating state. No pad
   temperature row is shown because no pad-temperature reading has been validated.
 
@@ -24,7 +26,15 @@ The overview includes Mac die-temperature history. The collapsed mini view shows
 the die value; expand it for all rows. The context menu and tooltip describe pad
 status and the difference between commanded and measured RPM.
 
-XRG does not open the pad or write hardware commands. The JSON reader checks
+To check whether the fan responds, right-click **Temperature**, choose
+**Check cooling pad airflow…**, feel the baseline at the underside intake,
+then click **Start check**. The controller requests at least 3,000 rpm for
+about 20 seconds. **Airflow test** appears after the pad acknowledges that
+target. Feel for a change in suction. The check expires even if XRG quits.
+The menu offers it when the connected controller supports the test and its
+acknowledged target is below 3,000 rpm.
+
+XRG writes a short-lived request to the controller. The JSON reader checks
 schema, field types, valid RPM range and freshness, caps file size at 64 KiB, and
 clears old command values on errors. Mac sensors continue updating if the pad
 controller stops. The monitor reads and does not modify internal Mac fan control.
@@ -44,8 +54,7 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild \
 Build output included SDK/deprecation warnings. The app was locally ad-hoc
 signed and installed, and its executable hash matched the built artifact.
 The app was relaunched and the native view was visually inspected.
-One observed render showed 137.9°F, internal fans at 1675/1801 RPM, and a
-1600 RPM pad command. These are samples, not performance comparisons.
+The overview labels the external pad command separately from Mac tachometer readings.
 
 Compile and run the live integration check with the pad service active:
 
@@ -64,10 +73,20 @@ rejected six deliberately malformed/stale inputs without modifying the live
 file. A separate SIGSTOP/SIGCONT test of the controller verified that XRG showed
 `Stale` after 15 seconds, then recovered when publication resumed.
 
+With an observer ready at the intake, run the same request used by the menu:
+
+```sh
+"$HOME/Library/Caches/verify-xrg-cooling" --airflow-test
+```
+
+On this Mac the live check exited 0. The baseline was 2,750 rpm requested,
+the pad acknowledged 3,000 rpm, and the automatic curve resumed at 2,600 rpm.
+The installed graph displayed **Pad target 3000 rpm** and **Airflow test**.
+
 ## Gaps / not covered
 
 No pad tachometer, pad-temperature sensor, calibrated noise or cooling-performance
-benefit was measured. No XRG fan-control buttons are included. Linux, Intel Macs,
+benefit was measured. Linux, Intel Macs,
 other pads/firmware, sleep/wake and reboot/login were not tested. The build is
 locally ad-hoc signed, not notarized. Existing unrelated XRG modules were not
 regression-tested beyond observing the application running after relaunch.

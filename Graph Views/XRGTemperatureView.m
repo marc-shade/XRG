@@ -407,14 +407,16 @@
         [values addObject:[NSString stringWithFormat:@"%ld rpm", (long)fan.actualSpeed]];
     }
     if (fans.count == 0) { [labels addObject:@"Mac fans"]; [values addObject:@"Unavailable"]; }
-    [labels addObject:@"Pad cmd"];
-    NSString *padValue = pad.commandedRPM ? [NSString stringWithFormat:@"%@ rpm", pad.commandedRPM] :
-        ([@[@"Stopped", @"Stale", @"Disconnected"] containsObject:pad.controllerState] ? pad.controllerState : @"Unavailable");
-    [values addObject:padValue];
+    [labels addObject:@"Pad target"];
+    [values addObject:pad.commandedRPM ? [NSString stringWithFormat:@"%@ rpm", pad.commandedRPM] : @"Unavailable"];
+    if (pad.measuredRPM) {
+        [labels addObject:@"Pad actual"];
+        [values addObject:[NSString stringWithFormat:@"%@ rpm", pad.measuredRPM]];
+    }
     [labels addObject:@"Pad state"];
-    NSArray *displayStates = @[@"Automatic", @"Failsafe", @"Stopped", @"Stale", @"Disconnected"];
+    NSArray *displayStates = @[@"Automatic", @"Airflow test", @"Failsafe", @"Stopped", @"Stale", @"Disconnected"];
     [values addObject:[displayStates containsObject:pad.controllerState] ? pad.controllerState : @"Unavailable"];
-    self.toolTip = [NSString stringWithFormat:@"Mac die: hottest available die sensor. Mac fans: measured SMC RPM.\nPad: %@. Pad RPM is an acknowledged command, not a tachometer. No pad temperature reading is exposed by the current protocol.", pad.controllerState];
+    self.toolTip = [NSString stringWithFormat:@"Mac fans show measured SMC speed. Pad target is the speed acknowledged by the cooling pad.\nController: %@. Right-click for blade-speed availability and the airflow check.", pad.controllerState];
 
     if ([self shouldDrawMiniGraph]) {
         [self drawLeftText:@"Mac die" centerText:nil rightText:temperature inRect:[self paddedTextRect]];
@@ -540,6 +542,17 @@
     [parentWindow mouseUp:theEvent];
 }
 
+- (void)checkPadAirflow:(id)sender {
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = @"Check cooling pad airflow";
+    alert.informativeText = @"Hold your hand just outside the pad’s underside intake, without covering it. Feel the current airflow. When ready, start the check and keep your hand in the same place. Watch for “Airflow test” in the Temperature panel and feel for stronger suction. The controller raises the target for about 20 seconds, then resumes its normal curve.";
+    [alert addButtonWithTitle:@"Start check"];
+    [alert addButtonWithTitle:@"Cancel"];
+    if ([alert runModal] != NSAlertFirstButtonReturn) return;
+    NSError *error = nil;
+    if (![XRGTemperatureMiner.shared.coolingPad requestAirflowTest:&error]) [NSApp presentError:error];
+}
+
 - (NSMenu *)menuForEvent:(NSEvent *)theEvent {
     NSMenu *myMenu = [[NSMenu alloc] initWithTitle:@"Temperature View"];
     NSMenuItem *tMI;
@@ -551,8 +564,12 @@
         overview.state = [self usesCoolingOverview] ? NSControlStateValueOn : NSControlStateValueOff;
         [myMenu addItem:overview];
         [myMenu addItemWithTitle:[NSString stringWithFormat:@"Cooling pad: %@", pad.controllerState] action:nil keyEquivalent:@""];
-        [myMenu addItemWithTitle:[NSString stringWithFormat:@"Pad command: %@", pad.commandedRPM ? [NSString stringWithFormat:@"%@ rpm", pad.commandedRPM] : @"unavailable"] action:nil keyEquivalent:@""];
-        [myMenu addItemWithTitle:@"Pad tachometer / temperature: unavailable" action:nil keyEquivalent:@""];
+        [myMenu addItemWithTitle:[NSString stringWithFormat:@"Requested pad speed: %@", pad.commandedRPM ? [NSString stringWithFormat:@"%@ rpm", pad.commandedRPM] : @"unavailable"] action:nil keyEquivalent:@""];
+        if (pad.airflowTestAvailable) {
+            NSMenuItem *check = [myMenu addItemWithTitle:@"Check cooling pad airflow…" action:@selector(checkPadAirflow:) keyEquivalent:@""];
+            check.target = self;
+        }
+        [myMenu addItemWithTitle:pad.measuredRPM ? [NSString stringWithFormat:@"Measured pad speed: %@ rpm", pad.measuredRPM] : @"Measured pad speed: unavailable" action:nil keyEquivalent:@""];
         [myMenu addItem:NSMenuItem.separatorItem];
     }
 
