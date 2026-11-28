@@ -14,6 +14,7 @@
 #include "collectors/sensors_collector.h"
 #include "collectors/aitoken_collector.h"
 #include "collectors/aitoken_pricing.h"
+#include "widgets/aitoken_plot.h"
 #include "collectors/process_collector.h"
 #include "collectors/tpu_collector.h"
 #include "ui/preferences_window.h"
@@ -2112,29 +2113,22 @@ static gboolean on_aitoken_motion_notify(GtkWidget *widget, GdkEventMotion *even
     GtkAllocation allocation;
     gtk_widget_get_allocation(widget, &allocation);
 
-    /* Get datasets */
-    XRGDataset *input_dataset = xrg_aitoken_collector_get_input_dataset(state->aitoken_collector);
-    XRGDataset *output_dataset = xrg_aitoken_collector_get_output_dataset(state->aitoken_collector);
-    gint count = xrg_dataset_get_count(input_dataset);
-
-    if (count < 2) {
+    XRGDataset *usage = xrg_aitoken_collector_get_total_dataset(state->aitoken_collector);
+    gint count = xrg_dataset_get_count(usage);
+    if (!count) {
         gtk_widget_set_tooltip_text(widget, "AI Tokens: Waiting for data...");
         return FALSE;
     }
 
-    /* Calculate which data point the mouse is over */
-    gint index = (gint)((event->x / allocation.width) * count);
-    if (index < 0) index = 0;
-    if (index >= count) index = count - 1;
-
-    /* Get values at this index (tokens/min) */
-    gdouble input_val = xrg_dataset_get_value(input_dataset, index);
-    gdouble output_val = xrg_dataset_get_value(output_dataset, index);
-    gdouble total_val = input_val + output_val;
-
-    /* Set tooltip */
-    gchar *tooltip = g_strdup_printf("AI Token Usage: %.0f tokens/min\nInput: %.0f | Output: %.0f",
-                                     total_val, input_val, output_val);
+    gint bar_width = state->prefs->show_activity_bars ? MIN(20, allocation.width / 4) : 0;
+    gint plot_width = MAX(1, allocation.width - bar_width);
+    gint index = CLAMP((gint)(event->x * count / plot_width), 0, count - 1);
+    XRGDataset *input = xrg_aitoken_collector_get_input_dataset(state->aitoken_collector);
+    XRGDataset *output = xrg_aitoken_collector_get_output_dataset(state->aitoken_collector);
+    gchar *tooltip = g_strdup_printf("AI Token Usage: %.1f tok/s\nClaude input: %.1f/s | output: %.1f/s",
+                                     xrg_dataset_get_value(usage, index) / 60.0,
+                                     xrg_dataset_get_value(input, index) / 60.0,
+                                     xrg_dataset_get_value(output, index) / 60.0);
     gtk_widget_set_tooltip_text(widget, tooltip);
     g_free(tooltip);
 
@@ -2819,193 +2813,10 @@ static gboolean on_draw_aitoken(GtkWidget *widget, cairo_t *cr, gpointer user_da
     cairo_rectangle(cr, 0.5, 0.5, width - 1, height - 1);
     cairo_stroke(cr);
 
-    /* Get AI Token datasets */
-    XRGDataset *input_dataset = xrg_aitoken_collector_get_input_dataset(state->aitoken_collector);
-    XRGDataset *output_dataset = xrg_aitoken_collector_get_output_dataset(state->aitoken_collector);
-    XRGDataset *gemini_dataset = xrg_aitoken_collector_get_gemini_dataset(state->aitoken_collector);
-
-    gint count = xrg_dataset_get_count(input_dataset);
-    if (count < 2) {
-        /* Not enough data yet */
-        /* Draw label indicating waiting for data */
-        GdkRGBA *text_color = &state->prefs->text_color;
-        cairo_set_source_rgba(cr, text_color->red, text_color->green, text_color->blue, text_color->alpha * 0.5);
-        cairo_select_font_face(cr, "monospace", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
-        cairo_set_font_size(cr, 10);
-        cairo_move_to(cr, 5, 12);
-        cairo_show_text(cr, "AI Tokens: Waiting for data...");
-        return FALSE;
-    }
-
-    /* Find maximum rate for scaling (minimum 100 tokens/min) */
-    gdouble max_rate = 100.0;
-    for (gint i = 0; i < count; i++) {
-        gdouble input = xrg_dataset_get_value(input_dataset, i);
-        gdouble output = xrg_dataset_get_value(output_dataset, i);
-        gdouble gemini = xrg_dataset_get_value(gemini_dataset, i);
-        if (input > max_rate) max_rate = input;
-        if (output > max_rate) max_rate = output;
-        if (gemini > max_rate) max_rate = gemini;
-    }
-
-    /* Draw input tokens (cyan - FG1) */
-    GdkRGBA *fg1_color = &state->prefs->graph_fg1_color;
-    cairo_set_source_rgba(cr, fg1_color->red, fg1_color->green, fg1_color->blue, fg1_color->alpha);
-
-    XRGGraphStyle style = state->prefs->aitoken_graph_style;
-
-    if (style == XRG_GRAPH_STYLE_SOLID) {
-        /* Solid filled area (original behavior) */
-        cairo_move_to(cr, 0, height);
-        for (gint i = 0; i < count; i++) {
-            gdouble value = xrg_dataset_get_value(input_dataset, i);
-            gdouble x = (gdouble)i / count * width;
-            gdouble y = height - (value / max_rate * height);
-            cairo_line_to(cr, x, y);
-        }
-        cairo_line_to(cr, width, height);
-        cairo_close_path(cr);
-        cairo_fill(cr);
-    } else if (style == XRG_GRAPH_STYLE_PIXEL) {
-        /* Chunky pixels - fill area with dots */
-        gint dot_spacing = 4;
-        for (gint i = 0; i < count; i++) {
-            gdouble value = xrg_dataset_get_value(input_dataset, i);
-            gdouble x = (gdouble)i / count * width;
-            gdouble y_top = height - (value / max_rate * height);
-
-            /* Fill from bottom to the data line with dots */
-            for (gdouble y = height; y >= y_top; y -= dot_spacing) {
-                cairo_arc(cr, x, y, 1.5, 0, 2 * G_PI);
-                cairo_fill(cr);
-            }
-        }
-    } else if (style == XRG_GRAPH_STYLE_DOT) {
-        /* Fine dots - fill area with small dots */
-        gint dot_spacing = 2;
-        for (gint i = 0; i < count; i++) {
-            gdouble value = xrg_dataset_get_value(input_dataset, i);
-            gdouble x = (gdouble)i / count * width;
-            gdouble y_top = height - (value / max_rate * height);
-
-            /* Fill from bottom to the data line with dots */
-            for (gdouble y = height; y >= y_top; y -= dot_spacing) {
-                cairo_arc(cr, x, y, 0.6, 0, 2 * G_PI);
-                cairo_fill(cr);
-            }
-        }
-    } else if (style == XRG_GRAPH_STYLE_HOLLOW) {
-        /* Hollow - outline only with dots */
-        for (gint i = 0; i < count; i++) {
-            gdouble value = xrg_dataset_get_value(input_dataset, i);
-            gdouble x = (gdouble)i / count * width;
-            gdouble y = height - (value / max_rate * height);
-            cairo_arc(cr, x, y, 1.0, 0, 2 * G_PI);
-            cairo_fill(cr);
-        }
-    }
-
-    /* Draw output tokens (purple - FG2) */
-    GdkRGBA *fg2_color = &state->prefs->graph_fg2_color;
-    cairo_set_source_rgba(cr, fg2_color->red, fg2_color->green, fg2_color->blue, fg2_color->alpha * 0.7);
-
-    if (style == XRG_GRAPH_STYLE_SOLID) {
-        /* Solid filled area (original behavior) */
-        cairo_move_to(cr, 0, height);
-        for (gint i = 0; i < count; i++) {
-            gdouble value = xrg_dataset_get_value(output_dataset, i);
-            gdouble x = (gdouble)i / count * width;
-            gdouble y = height - (value / max_rate * height);
-            cairo_line_to(cr, x, y);
-        }
-        cairo_line_to(cr, width, height);
-        cairo_close_path(cr);
-        cairo_fill(cr);
-    } else if (style == XRG_GRAPH_STYLE_PIXEL) {
-        /* Chunky pixels - fill area with dots */
-        gint dot_spacing = 4;
-        for (gint i = 0; i < count; i++) {
-            gdouble value = xrg_dataset_get_value(output_dataset, i);
-            gdouble x = (gdouble)i / count * width;
-            gdouble y_top = height - (value / max_rate * height);
-
-            /* Fill from bottom to the data line with dots */
-            for (gdouble y = height; y >= y_top; y -= dot_spacing) {
-                cairo_arc(cr, x, y, 1.5, 0, 2 * G_PI);
-                cairo_fill(cr);
-            }
-        }
-    } else if (style == XRG_GRAPH_STYLE_DOT) {
-        /* Fine dots - fill area with small dots */
-        gint dot_spacing = 2;
-        for (gint i = 0; i < count; i++) {
-            gdouble value = xrg_dataset_get_value(output_dataset, i);
-            gdouble x = (gdouble)i / count * width;
-            gdouble y_top = height - (value / max_rate * height);
-
-            /* Fill from bottom to the data line with dots */
-            for (gdouble y = height; y >= y_top; y -= dot_spacing) {
-                cairo_arc(cr, x, y, 0.6, 0, 2 * G_PI);
-                cairo_fill(cr);
-            }
-        }
-    } else if (style == XRG_GRAPH_STYLE_HOLLOW) {
-        /* Hollow - outline only with dots */
-        for (gint i = 0; i < count; i++) {
-            gdouble value = xrg_dataset_get_value(output_dataset, i);
-            gdouble x = (gdouble)i / count * width;
-            gdouble y = height - (value / max_rate * height);
-            cairo_arc(cr, x, y, 1.0, 0, 2 * G_PI);
-            cairo_fill(cr);
-        }
-    }
-
-    /* Draw Gemini tokens (green - FG3) */
-    GdkRGBA *fg3_color = &state->prefs->graph_fg3_color;
-    cairo_set_source_rgba(cr, fg3_color->red, fg3_color->green, fg3_color->blue, fg3_color->alpha * 0.7);
-
-    if (style == XRG_GRAPH_STYLE_SOLID) {
-        cairo_move_to(cr, 0, height);
-        for (gint i = 0; i < count; i++) {
-            gdouble value = xrg_dataset_get_value(gemini_dataset, i);
-            gdouble x = (gdouble)i / count * width;
-            gdouble y = height - (value / max_rate * height);
-            cairo_line_to(cr, x, y);
-        }
-        cairo_line_to(cr, width, height);
-        cairo_close_path(cr);
-        cairo_fill(cr);
-    } else if (style == XRG_GRAPH_STYLE_PIXEL) {
-        gint dot_spacing = 4;
-        for (gint i = 0; i < count; i++) {
-            gdouble value = xrg_dataset_get_value(gemini_dataset, i);
-            gdouble x = (gdouble)i / count * width;
-            gdouble y_top = height - (value / max_rate * height);
-            for (gdouble y = height; y >= y_top; y -= dot_spacing) {
-                cairo_arc(cr, x, y, 1.5, 0, 2 * G_PI);
-                cairo_fill(cr);
-            }
-        }
-    } else if (style == XRG_GRAPH_STYLE_DOT) {
-        gint dot_spacing = 2;
-        for (gint i = 0; i < count; i++) {
-            gdouble value = xrg_dataset_get_value(gemini_dataset, i);
-            gdouble x = (gdouble)i / count * width;
-            gdouble y_top = height - (value / max_rate * height);
-            for (gdouble y = height; y >= y_top; y -= dot_spacing) {
-                cairo_arc(cr, x, y, 0.6, 0, 2 * G_PI);
-                cairo_fill(cr);
-            }
-        }
-    } else if (style == XRG_GRAPH_STYLE_HOLLOW) {
-        for (gint i = 0; i < count; i++) {
-            gdouble value = xrg_dataset_get_value(gemini_dataset, i);
-            gdouble x = (gdouble)i / count * width;
-            gdouble y = height - (value / max_rate * height);
-            cairo_arc(cr, x, y, 1.0, 0, 2 * G_PI);
-            cairo_fill(cr);
-        }
-    }
+    gint text_width = xrg_aitoken_draw_plot(cr, state->prefs, state->aitoken_collector, width, height);
+    cairo_save(cr);
+    cairo_rectangle(cr, 0, 0, text_width, height);
+    cairo_clip(cr);
 
     /* Overlay text labels */
     GdkRGBA *text_color = &state->prefs->text_color;
@@ -3019,26 +2830,16 @@ static gboolean on_draw_aitoken(GtkWidget *widget, cairo_t *cr, gpointer user_da
     /* Convert tokens per minute to tokens per second */
     gdouble token_rate = tokens_per_min / 60.0;
 
-    /* Line 1: AI Tokens label */
-    gchar *line1 = g_strdup_printf("AI Tokens");
-    cairo_move_to(cr, 5, 15);
-    cairo_show_text(cr, line1);
-    g_free(line1);
-
-    /* Line 2: Token rate */
-    gchar *line2 = g_strdup_printf("Rate: %.0f/s", token_rate);
-    cairo_move_to(cr, 5, 27);
-    cairo_show_text(cr, line2);
-    g_free(line2);
+    xrg_aitoken_draw_heading(cr, text_width, height, token_rate);
 
     /* Line 3: Total tokens */
     gchar *line3 = g_strdup_printf("Total: %lu", (unsigned long)total_tokens);
-    cairo_move_to(cr, 5, 39);
+    cairo_move_to(cr, 5, 27);
     cairo_show_text(cr, line3);
     g_free(line3);
 
     /* Line 4: Cost or Cap display based on billing mode */
-    gint next_y = 51;
+    gint next_y = 39;
 
     /* Update cost calculations */
     xrg_aitoken_collector_update_costs(state->aitoken_collector, state->prefs);
@@ -3144,86 +2945,7 @@ static gboolean on_draw_aitoken(GtkWidget *widget, cairo_t *cr, gpointer user_da
         }
     }
 
-    /* Draw activity bar on the right (if enabled) */
-    if (state->prefs->show_activity_bars) {
-        gint bar_x = width - 20;  /* 20px from right edge */
-        gint bar_width = 20;
-
-        /* Draw bar background */
-        cairo_set_source_rgba(cr, bg_color->red, bg_color->green, bg_color->blue, bg_color->alpha);
-        cairo_rectangle(cr, bar_x, 0, bar_width, height);
-        cairo_fill(cr);
-
-        /* Draw bar border */
-        cairo_set_source_rgba(cr, border_color->red, border_color->green, border_color->blue, border_color->alpha);
-        cairo_set_line_width(cr, 1.0);
-        cairo_rectangle(cr, bar_x + 0.5, 0.5, bar_width - 1, height - 1);
-        cairo_stroke(cr);
-
-        /* Find max token rate in dataset to scale the bar */
-        gdouble max_rate = 1.0;  /* Minimum to avoid division by zero */
-        for (gint i = 0; i < count; i++) {
-            gdouble input_val = xrg_dataset_get_value(input_dataset, i);
-            gdouble output_val = xrg_dataset_get_value(output_dataset, i);
-            gdouble gemini_val = xrg_dataset_get_value(gemini_dataset, i);
-            gdouble total_val = input_val + output_val + gemini_val;
-            if (total_val > max_rate) {
-                max_rate = total_val;
-            }
-        }
-
-        /* Draw filled bar representing current token rate */
-        gdouble current_value = token_rate / max_rate;
-        if (current_value > 1.0) current_value = 1.0;  /* Cap at 100% */
-        gdouble fill_height = current_value * height;
-        gdouble bar_y = height - fill_height;
-
-        XRGGraphStyle bar_style = state->prefs->activity_bar_style;
-        GdkRGBA gradient_color;
-
-        if (bar_style == XRG_GRAPH_STYLE_SOLID) {
-            /* Draw gradient by slicing horizontally */
-            for (gdouble y = height; y >= bar_y; y -= 1.0) {
-                gdouble position = (height - y) / height;
-                get_activity_bar_gradient_color(position, state->prefs, &gradient_color);
-                cairo_set_source_rgba(cr, gradient_color.red, gradient_color.green, gradient_color.blue, gradient_color.alpha);
-                cairo_rectangle(cr, bar_x, y, bar_width, 1.0);
-                cairo_fill(cr);
-            }
-        } else if (bar_style == XRG_GRAPH_STYLE_PIXEL) {
-            /* Chunky pixels with gradient colors */
-            for (gdouble y = height; y >= bar_y; y -= 4) {
-                gdouble position = (height - y) / height;
-                get_activity_bar_gradient_color(position, state->prefs, &gradient_color);
-                cairo_set_source_rgba(cr, gradient_color.red, gradient_color.green, gradient_color.blue, gradient_color.alpha);
-                for (gdouble x = bar_x; x < bar_x + bar_width; x += 4) {
-                    cairo_arc(cr, x + 2, y, 1.5, 0, 2 * G_PI);
-                    cairo_fill(cr);
-                }
-            }
-        } else if (bar_style == XRG_GRAPH_STYLE_DOT) {
-            /* Fine dots with gradient colors */
-            for (gdouble y = height; y >= bar_y; y -= 2) {
-                gdouble position = (height - y) / height;
-                get_activity_bar_gradient_color(position, state->prefs, &gradient_color);
-                cairo_set_source_rgba(cr, gradient_color.red, gradient_color.green, gradient_color.blue, gradient_color.alpha);
-                for (gdouble x = bar_x; x < bar_x + bar_width; x += 2) {
-                    cairo_arc(cr, x + 1, y, 0.6, 0, 2 * G_PI);
-                    cairo_fill(cr);
-                }
-            }
-        } else if (bar_style == XRG_GRAPH_STYLE_HOLLOW) {
-            /* Outline only - draw dots at top of fill level with gradient color */
-            gdouble position = (height - bar_y) / height;
-            get_activity_bar_gradient_color(position, state->prefs, &gradient_color);
-            cairo_set_source_rgba(cr, gradient_color.red, gradient_color.green, gradient_color.blue, gradient_color.alpha);
-            for (gdouble x = bar_x; x < bar_x + bar_width; x += 2) {
-                cairo_arc(cr, x, bar_y, 1.0, 0, 2 * G_PI);
-                cairo_fill(cr);
-            }
-        }
-    }
-
+    cairo_restore(cr);
     return FALSE;
 }
 

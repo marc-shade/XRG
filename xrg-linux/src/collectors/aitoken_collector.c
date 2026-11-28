@@ -3,753 +3,26 @@
 #ifndef XRG_CLI_TEST
 #include "../core/preferences.h"
 #endif
-#include <glib/gstdio.h>
-#include <json-glib/json-glib.h>
-#include <sqlite3.h>
 #include <string.h>
 
-/**
- * Auto-detect Claude JSONL path from common locations
- */
-static gchar* auto_detect_claude_path(void) {
-    const gchar *home = g_get_home_dir();
-
-    /* Check common locations */
-    const gchar *paths[] = {
-        ".claude/projects",
-        ".config/claude/projects",
-        ".anthropic/projects",
-        NULL
-    };
-
-    for (gint i = 0; paths[i] != NULL; i++) {
-        gchar *full_path = g_build_filename(home, paths[i], NULL);
-
-        if (g_file_test(full_path, G_FILE_TEST_IS_DIR)) {
-            return full_path;
-        }
-
-        g_free(full_path);
-    }
-
-    return NULL;
-}
-
-/**
- * Auto-detect Codex sessions path
- * Location: ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl
- */
-static gchar* auto_detect_codex_path(void) {
-    const gchar *home = g_get_home_dir();
-    gchar *codex_path = g_build_filename(home, ".codex", "sessions", NULL);
-
-    if (g_file_test(codex_path, G_FILE_TEST_IS_DIR)) {
-        return codex_path;
-    }
-
-    g_free(codex_path);
-    return NULL;
-}
-
-/**
- * Auto-detect Gemini CLI chats path
- * Location: ~/.gemini/tmp/<hash>/chats/session-*.json
- */
-static gchar* auto_detect_gemini_path(void) {
-    const gchar *home = g_get_home_dir();
-    gchar *gemini_path = g_build_filename(home, ".gemini", "tmp", NULL);
-
-    if (g_file_test(gemini_path, G_FILE_TEST_IS_DIR)) {
-        return gemini_path;
-    }
-
-    g_free(gemini_path);
-    return NULL;
-}
-
-/**
- * Auto-detect the Hermes agent state database.
- * Location: ~/.hermes/state.db (SQLite). Hermes is a local agent framework
- * that records per-session model, token, and cost data in this DB.
- */
-static gchar* auto_detect_hermes_path(void) {
-    const gchar *home = g_get_home_dir();
-    gchar *db_path = g_build_filename(home, ".hermes", "state.db", NULL);
-
-    if (g_file_test(db_path, G_FILE_TEST_IS_REGULAR)) {
-        return db_path;
-    }
-
-    g_free(db_path);
-    return NULL;
-}
-
-/**
- * Read Hermes token/model/cost stats from its SQLite state DB.
- *
- * The Hermes `sessions` table records, per session: the model used, the
- * input/output token split, and a cost that Hermes itself computes
- * (actual_cost_usd, falling back to estimated_cost_usd). We aggregate across
- * all sessions and also build a per-model breakdown so the "models we use in
- * Hermes" are visible in XRG's per-model display.
- *
- * Opened read-only and immutable so XRG never blocks or interferes with a
- * Hermes process that holds the DB open (WAL mode).
- */
-static void read_hermes_tokens(const gchar *db_path, AITokenStats *stats) {
-    if (!db_path)
-        return;
-
-    /* file:...?immutable=1 => no locks taken, safe alongside a live Hermes. */
-    gchar *uri = g_strdup_printf("file:%s?immutable=1&mode=ro", db_path);
-
-    sqlite3 *db = NULL;
-    int rc = sqlite3_open_v2(uri, &db,
-                             SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, NULL);
-    g_free(uri);
-    if (rc != SQLITE_OK) {
-        if (db)
-            sqlite3_close(db);
-        return;
-    }
-
-    const char *sql =
-        "SELECT model, "
-        "       SUM(COALESCE(input_tokens,0)), "
-        "       SUM(COALESCE(output_tokens,0)), "
-        "       SUM(COALESCE(actual_cost_usd, estimated_cost_usd, 0)) "
-        "FROM sessions "
-        "WHERE model IS NOT NULL AND model != '' "
-        "GROUP BY model";
-
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) {
-        sqlite3_close(db);
-        return;
-    }
-
-    guint64 most_used_tokens = 0;
-
-    while (sqlite3_step(stmt) == SQLITE_ROW) {
-        const unsigned char *model = sqlite3_column_text(stmt, 0);
-        guint64 input = (guint64)sqlite3_column_int64(stmt, 1);
-        guint64 output = (guint64)sqlite3_column_int64(stmt, 2);
-        gdouble cost = sqlite3_column_double(stmt, 3);
-
-        stats->hermes_input_tokens += input;
-        stats->hermes_output_tokens += output;
-        stats->hermes_cost_usd += cost;
-
-        if (model && stats->hermes_model_tokens) {
-            const gchar *model_name = (const gchar *)model;
-            ModelTokens *mt = g_hash_table_lookup(stats->hermes_model_tokens, model_name);
-            if (!mt) {
-                mt = g_new0(ModelTokens, 1);
-                g_hash_table_insert(stats->hermes_model_tokens, g_strdup(model_name), mt);
-            }
-            mt->input_tokens += input;
-            mt->output_tokens += output;
-
-            /* Track the most-used Hermes model (by total tokens). */
-            guint64 model_total = mt->input_tokens + mt->output_tokens;
-            if (model_total > most_used_tokens) {
-                most_used_tokens = model_total;
-                g_free(stats->hermes_model);
-                stats->hermes_model = g_strdup(model_name);
-            }
-        }
-    }
-
-    sqlite3_finalize(stmt);
-    sqlite3_close(db);
-
-    stats->hermes_tokens = stats->hermes_input_tokens + stats->hermes_output_tokens;
-}
-
-/**
- * Parse tokens, session ID, and model from a single JSONL line
- */
-static gboolean parse_jsonl_tokens(const gchar *line, guint64 *input_tokens, guint64 *output_tokens, gchar **session_id, gchar **model) {
-    /* Skip empty lines */
-    if (!line || strlen(line) < 2) {
-        return FALSE;
-    }
-
-    JsonParser *parser = json_parser_new();
-    GError *error = NULL;
-
-    if (!json_parser_load_from_data(parser, line, -1, &error)) {
-        if (error) {
-            g_error_free(error);
-        }
-        g_object_unref(parser);
-        return FALSE;
-    }
-
-    JsonNode *root = json_parser_get_root(parser);
-    if (!root || !JSON_NODE_HOLDS_OBJECT(root)) {
-        g_object_unref(parser);
-        return FALSE;
-    }
-
-    JsonObject *obj = json_node_get_object(root);
-    if (!obj) {
-        g_object_unref(parser);
-        return FALSE;
-    }
-
-    /* Extract session ID if requested */
-    if (session_id && json_object_has_member(obj, "sessionId")) {
-        const gchar *sid = json_object_get_string_member(obj, "sessionId");
-        if (sid && *session_id == NULL) {
-            *session_id = g_strdup(sid);
-        }
-    }
-
-    /* Extract model name if requested - can be at root level or inside message */
-    if (model) {
-        const gchar *mdl = NULL;
-
-        if (json_object_has_member(obj, "model")) {
-            mdl = json_object_get_string_member(obj, "model");
-        } else if (json_object_has_member(obj, "message")) {
-            JsonObject *message = json_object_get_object_member(obj, "message");
-            if (message && json_object_has_member(message, "model")) {
-                mdl = json_object_get_string_member(message, "model");
-            }
-        }
-
-        if (mdl) {
-            g_free(*model);
-            *model = g_strdup(mdl);
-        }
-    }
-
-    /* Look for usage object - can be at root level or inside message */
-    JsonObject *usage = NULL;
-
-    if (json_object_has_member(obj, "usage")) {
-        usage = json_object_get_object_member(obj, "usage");
-    } else if (json_object_has_member(obj, "message")) {
-        JsonObject *message = json_object_get_object_member(obj, "message");
-        if (message && json_object_has_member(message, "usage")) {
-            usage = json_object_get_object_member(message, "usage");
-        }
-    }
-
-    if (usage) {
-        if (json_object_has_member(usage, "input_tokens")) {
-            *input_tokens = json_object_get_int_member(usage, "input_tokens");
-        }
-
-        if (json_object_has_member(usage, "output_tokens")) {
-            *output_tokens = json_object_get_int_member(usage, "output_tokens");
-        }
-    }
-
-    g_object_unref(parser);
-    return (*input_tokens > 0 || *output_tokens > 0);
-}
-
-/**
- * Parse Codex JSONL for token_count events
- * Format: {"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":X,"output_tokens":Y}}}}
- */
-static gboolean parse_codex_token_event(const gchar *line, guint64 *total_tokens, guint64 *input_tokens, guint64 *output_tokens) {
-    if (!line || strlen(line) < 2) {
-        return FALSE;
-    }
-
-    JsonParser *parser = json_parser_new();
-    GError *error = NULL;
-
-    if (!json_parser_load_from_data(parser, line, -1, &error)) {
-        if (error) g_error_free(error);
-        g_object_unref(parser);
-        return FALSE;
-    }
-
-    JsonNode *root = json_parser_get_root(parser);
-    if (!root || !JSON_NODE_HOLDS_OBJECT(root)) {
-        g_object_unref(parser);
-        return FALSE;
-    }
-
-    JsonObject *obj = json_node_get_object(root);
-
-    /* Check for event_msg type with token_count payload */
-    if (!json_object_has_member(obj, "type") ||
-        g_strcmp0(json_object_get_string_member(obj, "type"), "event_msg") != 0) {
-        g_object_unref(parser);
-        return FALSE;
-    }
-
-    if (!json_object_has_member(obj, "payload")) {
-        g_object_unref(parser);
-        return FALSE;
-    }
-
-    JsonObject *payload = json_object_get_object_member(obj, "payload");
-    if (!payload || !json_object_has_member(payload, "type") ||
-        g_strcmp0(json_object_get_string_member(payload, "type"), "token_count") != 0) {
-        g_object_unref(parser);
-        return FALSE;
-    }
-
-    if (!json_object_has_member(payload, "info")) {
-        g_object_unref(parser);
-        return FALSE;
-    }
-
-    JsonObject *info = json_object_get_object_member(payload, "info");
-    if (!info || !json_object_has_member(info, "total_token_usage")) {
-        g_object_unref(parser);
-        return FALSE;
-    }
-
-    JsonObject *usage = json_object_get_object_member(info, "total_token_usage");
-    if (usage) {
-        if (json_object_has_member(usage, "input_tokens")) {
-            *input_tokens = json_object_get_int_member(usage, "input_tokens");
-        }
-        if (json_object_has_member(usage, "output_tokens")) {
-            *output_tokens = json_object_get_int_member(usage, "output_tokens");
-        }
-        if (json_object_has_member(usage, "total_tokens")) {
-            *total_tokens = json_object_get_int_member(usage, "total_tokens");
-        } else {
-            *total_tokens = *input_tokens + *output_tokens;
-        }
-    }
-
-    g_object_unref(parser);
-    return (*total_tokens > 0);
-}
-
-/**
- * Parse Codex JSONL for model info from turn_context
- * Format: {"type":"turn_context","payload":{"model":"gpt-5.1-codex",...}}
- */
-static gchar* parse_codex_model(const gchar *line) {
-    if (!line || strlen(line) < 2) {
-        return NULL;
-    }
-
-    JsonParser *parser = json_parser_new();
-    if (!json_parser_load_from_data(parser, line, -1, NULL)) {
-        g_object_unref(parser);
-        return NULL;
-    }
-
-    JsonNode *root = json_parser_get_root(parser);
-    if (!root || !JSON_NODE_HOLDS_OBJECT(root)) {
-        g_object_unref(parser);
-        return NULL;
-    }
-
-    JsonObject *obj = json_node_get_object(root);
-
-    /* Check for turn_context type */
-    if (!json_object_has_member(obj, "type") ||
-        g_strcmp0(json_object_get_string_member(obj, "type"), "turn_context") != 0) {
-        g_object_unref(parser);
-        return NULL;
-    }
-
-    if (!json_object_has_member(obj, "payload")) {
-        g_object_unref(parser);
-        return NULL;
-    }
-
-    JsonObject *payload = json_object_get_object_member(obj, "payload");
-    if (!payload || !json_object_has_member(payload, "model")) {
-        g_object_unref(parser);
-        return NULL;
-    }
-
-    const gchar *model = json_object_get_string_member(payload, "model");
-    gchar *result = model ? g_strdup(model) : NULL;
-
-    g_object_unref(parser);
-    return result;
-}
-
-/**
- * Read Codex tokens from sessions directory
- * Path: ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl
- */
-static void read_codex_tokens(const gchar *sessions_path, guint64 *total_tokens, GHashTable *model_tokens) {
-    *total_tokens = 0;
-
-    GDir *sessions_dir = g_dir_open(sessions_path, 0, NULL);
-    if (!sessions_dir) return;
-
-    /* Traverse YYYY/MM/DD directory structure */
-    const gchar *year_name;
-    while ((year_name = g_dir_read_name(sessions_dir)) != NULL) {
-        gchar *year_path = g_build_filename(sessions_path, year_name, NULL);
-        if (!g_file_test(year_path, G_FILE_TEST_IS_DIR)) {
-            g_free(year_path);
-            continue;
-        }
-
-        GDir *year_dir = g_dir_open(year_path, 0, NULL);
-        if (!year_dir) {
-            g_free(year_path);
-            continue;
-        }
-
-        const gchar *month_name;
-        while ((month_name = g_dir_read_name(year_dir)) != NULL) {
-            gchar *month_path = g_build_filename(year_path, month_name, NULL);
-            if (!g_file_test(month_path, G_FILE_TEST_IS_DIR)) {
-                g_free(month_path);
-                continue;
-            }
-
-            GDir *month_dir = g_dir_open(month_path, 0, NULL);
-            if (!month_dir) {
-                g_free(month_path);
-                continue;
-            }
-
-            const gchar *day_name;
-            while ((day_name = g_dir_read_name(month_dir)) != NULL) {
-                gchar *day_path = g_build_filename(month_path, day_name, NULL);
-                if (!g_file_test(day_path, G_FILE_TEST_IS_DIR)) {
-                    g_free(day_path);
-                    continue;
-                }
-
-                GDir *day_dir = g_dir_open(day_path, 0, NULL);
-                if (!day_dir) {
-                    g_free(day_path);
-                    continue;
-                }
-
-                /* Find rollout-*.jsonl files */
-                const gchar *file_name;
-                while ((file_name = g_dir_read_name(day_dir)) != NULL) {
-                    if (g_str_has_prefix(file_name, "rollout-") &&
-                        g_str_has_suffix(file_name, ".jsonl")) {
-                        gchar *file_path = g_build_filename(day_path, file_name, NULL);
-
-                        FILE *fp = fopen(file_path, "r");
-                        if (fp) {
-                            gchar line[16384];
-                            guint64 last_total = 0;
-                            guint64 last_input = 0;
-                            guint64 last_output = 0;
-                            gchar *session_model = NULL;
-
-                            /* Find the last token_count event and model (most recent total) */
-                            while (fgets(line, sizeof(line), fp)) {
-                                guint64 tokens = 0, input = 0, output = 0;
-                                if (parse_codex_token_event(line, &tokens, &input, &output)) {
-                                    last_total = tokens;
-                                    last_input = input;
-                                    last_output = output;
-                                }
-                                /* Also look for model in turn_context */
-                                gchar *model = parse_codex_model(line);
-                                if (model) {
-                                    g_free(session_model);
-                                    session_model = model;
-                                }
-                            }
-                            fclose(fp);
-
-                            /* Add the last total from this session */
-                            *total_tokens += last_total;
-
-                            /* Track per-model tokens if we found a model */
-                            if (session_model && model_tokens && last_total > 0) {
-                                ModelTokens *mt = g_hash_table_lookup(model_tokens, session_model);
-                                if (!mt) {
-                                    mt = g_new0(ModelTokens, 1);
-                                    g_hash_table_insert(model_tokens, g_strdup(session_model), mt);
-                                }
-                                mt->input_tokens += last_input;
-                                mt->output_tokens += last_output;
-                            }
-                            g_free(session_model);
-                        }
-                        g_free(file_path);
-                    }
-                }
-                g_dir_close(day_dir);
-                g_free(day_path);
-            }
-            g_dir_close(month_dir);
-            g_free(month_path);
-        }
-        g_dir_close(year_dir);
-        g_free(year_path);
-    }
-    g_dir_close(sessions_dir);
-}
-
-/**
- * Parse Gemini session JSON for tokens
- * Format: messages array with "tokens" objects containing input/output/total
- */
-static void read_gemini_session_file(const gchar *file_path, guint64 *total_tokens, GHashTable *model_tokens) {
-    JsonParser *parser = json_parser_new();
-    GError *error = NULL;
-
-    if (!json_parser_load_from_file(parser, file_path, &error)) {
-        if (error) g_error_free(error);
-        g_object_unref(parser);
-        return;
-    }
-
-    JsonNode *root = json_parser_get_root(parser);
-    if (!root || !JSON_NODE_HOLDS_OBJECT(root)) {
-        g_object_unref(parser);
-        return;
-    }
-
-    JsonObject *obj = json_node_get_object(root);
-
-    /* Look for messages array */
-    if (!json_object_has_member(obj, "messages")) {
-        g_object_unref(parser);
-        return;
-    }
-
-    JsonArray *messages = json_object_get_array_member(obj, "messages");
-    if (!messages) {
-        g_object_unref(parser);
-        return;
-    }
-
-    /* Sum tokens from all messages */
-    guint len = json_array_get_length(messages);
-    for (guint i = 0; i < len; i++) {
-        JsonNode *msg_node = json_array_get_element(messages, i);
-        if (!msg_node || !JSON_NODE_HOLDS_OBJECT(msg_node)) continue;
-
-        JsonObject *msg = json_node_get_object(msg_node);
-        if (!msg || !json_object_has_member(msg, "tokens")) continue;
-
-        JsonObject *tokens = json_object_get_object_member(msg, "tokens");
-        if (!tokens) continue;
-
-        guint64 input = 0, output = 0;
-        if (json_object_has_member(tokens, "input")) {
-            input = json_object_get_int_member(tokens, "input");
-        }
-        if (json_object_has_member(tokens, "output")) {
-            output = json_object_get_int_member(tokens, "output");
-        }
-
-        /* Use "total" if available, otherwise sum input + output */
-        if (json_object_has_member(tokens, "total")) {
-            *total_tokens += json_object_get_int_member(tokens, "total");
-        } else {
-            *total_tokens += input + output;
-        }
-
-        /* Track per-model tokens */
-        if (model_tokens && json_object_has_member(msg, "model")) {
-            const gchar *model_name = json_object_get_string_member(msg, "model");
-            if (model_name) {
-                ModelTokens *mt = g_hash_table_lookup(model_tokens, model_name);
-                if (!mt) {
-                    mt = g_new0(ModelTokens, 1);
-                    g_hash_table_insert(model_tokens, g_strdup(model_name), mt);
-                }
-                mt->input_tokens += input;
-                mt->output_tokens += output;
-            }
-        }
-    }
-
-    g_object_unref(parser);
-}
-
-/**
- * Read Gemini tokens from tmp directory
- * Path: ~/.gemini/tmp/<hash>/chats/session-*.json
- */
-static void read_gemini_tokens(const gchar *tmp_path, guint64 *total_tokens, GHashTable *model_tokens) {
-    *total_tokens = 0;
-
-    GDir *tmp_dir = g_dir_open(tmp_path, 0, NULL);
-    if (!tmp_dir) return;
-
-    /* Traverse <hash>/chats/ directories */
-    const gchar *hash_name;
-    while ((hash_name = g_dir_read_name(tmp_dir)) != NULL) {
-        gchar *hash_path = g_build_filename(tmp_path, hash_name, NULL);
-        if (!g_file_test(hash_path, G_FILE_TEST_IS_DIR)) {
-            g_free(hash_path);
-            continue;
-        }
-
-        gchar *chats_path = g_build_filename(hash_path, "chats", NULL);
-        if (!g_file_test(chats_path, G_FILE_TEST_IS_DIR)) {
-            g_free(chats_path);
-            g_free(hash_path);
-            continue;
-        }
-
-        GDir *chats_dir = g_dir_open(chats_path, 0, NULL);
-        if (!chats_dir) {
-            g_free(chats_path);
-            g_free(hash_path);
-            continue;
-        }
-
-        /* Find session-*.json files */
-        const gchar *file_name;
-        while ((file_name = g_dir_read_name(chats_dir)) != NULL) {
-            if (g_str_has_prefix(file_name, "session-") &&
-                g_str_has_suffix(file_name, ".json")) {
-                gchar *file_path = g_build_filename(chats_path, file_name, NULL);
-
-                guint64 session_tokens = 0;
-                read_gemini_session_file(file_path, &session_tokens, model_tokens);
-                *total_tokens += session_tokens;
-
-                g_free(file_path);
-            }
-        }
-        g_dir_close(chats_dir);
-        g_free(chats_path);
-        g_free(hash_path);
-    }
-    g_dir_close(tmp_dir);
-}
-
-/**
- * Find most recent JSONL file and read tokens for current session
- */
-static void read_jsonl_tokens(const gchar *dir_path, AITokenStats *stats, gchar **current_session_id) {
-    GDir *dir = g_dir_open(dir_path, 0, NULL);
-    if (!dir) return;
-
-    /* Find the most recently modified .jsonl file across all projects */
-    gchar *most_recent_file = NULL;
-    time_t most_recent_time = 0;
-
-    const gchar *filename;
-    while ((filename = g_dir_read_name(dir)) != NULL) {
-        gchar *full_path = g_build_filename(dir_path, filename, NULL);
-
-        if (g_file_test(full_path, G_FILE_TEST_IS_DIR)) {
-            GDir *project_dir = g_dir_open(full_path, 0, NULL);
-            if (project_dir) {
-                const gchar *project_file;
-                while ((project_file = g_dir_read_name(project_dir)) != NULL) {
-                    if (g_str_has_suffix(project_file, ".jsonl")) {
-                        gchar *jsonl_file = g_build_filename(full_path, project_file, NULL);
-
-                        if (g_file_test(jsonl_file, G_FILE_TEST_IS_REGULAR)) {
-                            GStatBuf stat_buf;
-                            if (g_stat(jsonl_file, &stat_buf) == 0) {
-                                if (stat_buf.st_mtime > most_recent_time) {
-                                    most_recent_time = stat_buf.st_mtime;
-                                    g_free(most_recent_file);
-                                    most_recent_file = g_strdup(jsonl_file);
-                                }
-                            }
-                        }
-
-                        g_free(jsonl_file);
-                    }
-                }
-                g_dir_close(project_dir);
-            }
-        }
-
-        g_free(full_path);
-    }
-    g_dir_close(dir);
-
-    /* If we found a recent file, read it and determine current session */
-    if (most_recent_file) {
-        FILE *fp = fopen(most_recent_file, "r");
-        if (fp) {
-            /* Lines holding message.usage routinely exceed any fixed buffer;
-             * getline() grows the allocation as needed */
-            gchar *line = NULL;
-            size_t line_cap = 0;
-            gchar *detected_session = NULL;
-
-            /* First, scan the last few lines to find the current session ID */
-            while (getline(&line, &line_cap, fp) != -1) {
-                guint64 input = 0, output = 0;
-                gchar *model = NULL;
-                parse_jsonl_tokens(line, &input, &output, &detected_session, &model);
-
-                /* Track the most recent model */
-                if (model) {
-                    g_free(stats->current_model);
-                    stats->current_model = model;  /* Transfer ownership */
-                }
-            }
-
-            /* If we found a session ID and it's different from current, we have a new session */
-            if (detected_session) {
-                if (*current_session_id == NULL || strcmp(*current_session_id, detected_session) != 0) {
-                    /* New session detected */
-                    g_free(*current_session_id);
-                    *current_session_id = detected_session;
-                    /* Session tokens will be recalculated */
-                } else {
-                    g_free(detected_session);
-                }
-
-                /* Now read the entire file and sum tokens for current session */
-                rewind(fp);
-                while (getline(&line, &line_cap, fp) != -1) {
-                    guint64 input = 0, output = 0;
-                    gchar *line_session = NULL;
-                    gchar *model = NULL;
-
-                    /*
-                     * parse_jsonl_tokens may allocate line_session and/or model
-                     * even when it returns FALSE (e.g. a JSONL line with a
-                     * "model" field but no "usage" block). Free them on every
-                     * iteration to avoid leaking one strdup per such line on
-                     * every poll (root cause of the ~2 GB/day memory growth
-                     * seen on long-running XRG sessions).
-                     */
-                    gboolean parsed = parse_jsonl_tokens(line, &input, &output, &line_session, &model);
-
-                    if (parsed &&
-                        line_session && *current_session_id &&
-                        strcmp(line_session, *current_session_id) == 0) {
-                        /* Only count tokens from the current session */
-                        stats->total_input_tokens += input;
-                        stats->total_output_tokens += output;
-
-                        /* Track per-model tokens */
-                        if (model && stats->model_tokens) {
-                            ModelTokens *mt = g_hash_table_lookup(stats->model_tokens, model);
-                            if (!mt) {
-                                /* Create new entry for this model */
-                                mt = g_new0(ModelTokens, 1);
-                                g_hash_table_insert(stats->model_tokens, g_strdup(model), mt);
-                            }
-                            mt->input_tokens += input;
-                            mt->output_tokens += output;
-                        }
-                    }
-
-                    g_free(line_session);
-                    g_free(model);
-                }
-            }
-            free(line);
-            fclose(fp);
-        }
-        g_free(most_recent_file);
-    }
-
-    stats->total_tokens = stats->total_input_tokens + stats->total_output_tokens;
-}
+#include "aitoken_sources.h"
+
+typedef struct {
+    gint64 when;
+    guint64 delta[RATE_COUNT];
+} TokenSample;
+
+typedef struct _XRGTokenMonitor {
+    XRGTokenSources *sources;
+    GThread *worker;
+    gint finished;
+    gboolean initialized;
+    GQueue samples;
+    guint64 counters[RATE_COUNT], snapshot[RATE_COUNT];
+    AITokenStats result;
+    gchar *claude_path, *hermes_path;
+    gboolean auto_detect;
+} XRGTokenMonitor;
 
 /**
  * Create new AI Token collector
@@ -768,58 +41,13 @@ XRGAITokenCollector* xrg_aitoken_collector_new(gint dataset_capacity) {
     collector->gemini_tokens_rate = xrg_dataset_new(dataset_capacity);
     collector->hermes_tokens_rate = xrg_dataset_new(dataset_capacity);
 
-    /* Initialize per-provider previous values */
-    collector->prev_claude_tokens = 0;
-    collector->prev_codex_tokens = 0;
-    collector->prev_gemini_tokens = 0;
-    collector->prev_hermes_tokens = 0;
+    collector->monitor = g_new0(XRGTokenMonitor, 1);
+    collector->monitor->sources = xrg_token_sources_new();
+    collector->ollama_tokens_rate = xrg_dataset_new(dataset_capacity);
 
-    /* Initialize stats */
-    collector->stats.source_type = AITOKEN_SOURCE_NONE;
-    collector->stats.source_path = NULL;
-    collector->stats.total_input_tokens = 0;
-    collector->stats.total_output_tokens = 0;
-    collector->stats.total_tokens = 0;
-    collector->stats.session_input_tokens = 0;
-    collector->stats.session_output_tokens = 0;
-    collector->stats.tokens_last_hour = 0;
-
-    /* Initialize per-model tracking */
     collector->stats.model_tokens = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
-    collector->stats.current_model = NULL;
-
-    /* Initialize Hermes per-model tracking (kept separate from model_tokens) */
     collector->stats.hermes_model_tokens = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
-    collector->stats.hermes_model = NULL;
-    collector->stats.hermes_tokens = 0;
-    collector->stats.hermes_input_tokens = 0;
-    collector->stats.hermes_output_tokens = 0;
-    collector->stats.hermes_cost_usd = 0.0;
-
-    /* Auto-detect by default */
     collector->auto_detect = TRUE;
-    collector->jsonl_path = NULL;
-    collector->db_path = NULL;
-    collector->otel_endpoint = NULL;
-
-    /* Session tracking */
-    collector->current_session_id = NULL;
-    collector->session_baseline_tokens = 0;
-
-    /* 0 (not now) so the first update() call is not swallowed by the 5s throttle */
-    collector->last_update_time = 0;
-    collector->prev_total_tokens = 0;
-
-    /* Initialize cost tracking */
-    memset(&collector->claude_cost, 0, sizeof(ProviderCostStats));
-    memset(&collector->codex_cost, 0, sizeof(ProviderCostStats));
-    memset(&collector->gemini_cost, 0, sizeof(ProviderCostStats));
-    memset(&collector->hermes_cost, 0, sizeof(ProviderCostStats));
-    collector->total_cost_usd = 0.0;
-    collector->session_cost_usd = 0.0;
-    collector->cost_rate_per_minute = 0.0;
-    collector->alert_triggered = FALSE;
-    collector->alert_message = NULL;
 
     return collector;
 }
@@ -830,6 +58,16 @@ XRGAITokenCollector* xrg_aitoken_collector_new(gint dataset_capacity) {
 void xrg_aitoken_collector_free(XRGAITokenCollector *collector) {
     if (collector == NULL)
         return;
+
+    XRGTokenMonitor *monitor = collector->monitor;
+    if (monitor->worker) g_thread_join(monitor->worker);
+    xrg_token_stats_clear(&monitor->result);
+    xrg_token_sources_free(monitor->sources);
+    g_queue_clear_full(&monitor->samples, g_free);
+    g_free(monitor->claude_path);
+    g_free(monitor->hermes_path);
+    g_free(monitor);
+    xrg_dataset_free(collector->ollama_tokens_rate);
 
     /* Free total datasets */
     xrg_dataset_free(collector->input_tokens_rate);
@@ -842,21 +80,10 @@ void xrg_aitoken_collector_free(XRGAITokenCollector *collector) {
     xrg_dataset_free(collector->gemini_tokens_rate);
     xrg_dataset_free(collector->hermes_tokens_rate);
 
-    g_free(collector->stats.source_path);
-    g_free(collector->stats.current_model);
-    if (collector->stats.model_tokens) {
-        g_hash_table_destroy(collector->stats.model_tokens);
-    }
-
-    g_free(collector->stats.hermes_model);
-    if (collector->stats.hermes_model_tokens) {
-        g_hash_table_destroy(collector->stats.hermes_model_tokens);
-    }
-
+    xrg_token_stats_clear(&collector->stats);
     g_free(collector->jsonl_path);
     g_free(collector->db_path);
     g_free(collector->otel_endpoint);
-    g_free(collector->current_session_id);
     g_free(collector->alert_message);
     g_free(collector);
 }
@@ -899,192 +126,117 @@ void xrg_aitoken_collector_set_auto_detect(XRGAITokenCollector *collector, gbool
     collector->auto_detect = auto_detect;
 }
 
-/**
- * Update token statistics
- */
+static gpointer read_sources(gpointer data) {
+    XRGTokenMonitor *m = data;
+    xrg_token_sources_read(m->sources, m->claude_path, m->hermes_path, m->auto_detect,
+                           &m->result, m->snapshot);
+    g_atomic_int_set(&m->finished, TRUE);
+    return NULL;
+}
+
+static void start_read(XRGAITokenCollector *collector) {
+    XRGTokenMonitor *m = collector->monitor;
+    if (m->initialized &&
+        (m->auto_detect != collector->auto_detect ||
+         g_strcmp0(m->claude_path, collector->jsonl_path) ||
+         g_strcmp0(m->hermes_path, collector->db_path))) {
+        xrg_token_sources_free(m->sources);
+        m->sources = xrg_token_sources_new();
+        m->initialized = FALSE;
+        g_queue_clear_full(&m->samples, g_free);
+    }
+    g_free(m->claude_path);
+    g_free(m->hermes_path);
+    m->claude_path = g_strdup(collector->jsonl_path);
+    m->hermes_path = g_strdup(collector->db_path);
+    m->auto_detect = collector->auto_detect;
+    g_atomic_int_set(&m->finished, FALSE);
+    m->worker = g_thread_new("xrg-token-usage", read_sources, m);
+}
+
+static void record_rates(XRGAITokenCollector *collector, gboolean received) {
+    XRGTokenMonitor *m = collector->monitor;
+    gint64 now = g_get_monotonic_time();
+    gint64 window = 10 * G_USEC_PER_SEC;
+    /* The native refresh preference is 0.1 to 5 seconds. Rebaseline on a
+       prolonged interruption so pre-suspend activity cannot become a spike. */
+    gboolean continuous = collector->last_update_time && now - collector->last_update_time <= window;
+    if (!continuous) {
+        g_queue_clear_full(&m->samples, g_free);
+        m->initialized = FALSE;
+    }
+    if (received) {
+        TokenSample sample = {.when = now};
+        gboolean changed = FALSE;
+        for (guint i = 0; i < RATE_COUNT; i++) {
+            if (m->initialized && continuous && m->snapshot[i] > m->counters[i]) {
+                sample.delta[i] = m->snapshot[i] - m->counters[i];
+                changed = TRUE;
+            }
+            m->counters[i] = m->snapshot[i];
+        }
+        if (changed) {
+            TokenSample *entry = g_new(TokenSample, 1);
+            *entry = sample;
+            g_queue_push_tail(&m->samples, entry);
+        }
+        m->initialized = TRUE;
+    }
+    while (m->samples.head && now - ((TokenSample *)m->samples.head->data)->when >= window)
+        g_free(g_queue_pop_head(&m->samples));
+    gdouble rates[RATE_COUNT] = {0};
+    for (GList *node = m->samples.head; node; node = node->next) {
+        TokenSample *sample = node->data;
+        for (guint i = 0; i < RATE_COUNT; i++)
+            rates[i] += sample->delta[i] * (60.0 * G_USEC_PER_SEC / window);
+    }
+    XRGDataset *datasets[] = { collector->input_tokens_rate, collector->output_tokens_rate,
+        collector->codex_tokens_rate, collector->gemini_tokens_rate, collector->hermes_tokens_rate,
+        collector->ollama_tokens_rate };
+    gdouble total = 0.0;
+    for (guint i = 0; i < RATE_COUNT; i++) {
+        xrg_dataset_add_value(datasets[i], rates[i]);
+        total += rates[i];
+    }
+    xrg_dataset_add_value(collector->total_tokens_rate, total);
+    xrg_dataset_add_value(collector->claude_tokens_rate, rates[RATE_INPUT] + rates[RATE_OUTPUT]);
+    collector->last_update_time = now;
+}
+
+static void collect(XRGAITokenCollector *collector, gboolean wait) {
+    XRGTokenMonitor *m = collector->monitor;
+    if (!m->worker) start_read(collector);
+    gboolean received = wait || g_atomic_int_get(&m->finished);
+    if (received) {
+        g_thread_join(m->worker);
+        m->worker = NULL;
+        xrg_token_stats_clear(&collector->stats);
+        collector->stats = m->result;
+        m->result = (AITokenStats){0};
+        collector->hermes_cost.total_cost = collector->stats.hermes_cost_usd;
+    }
+    record_rates(collector, received);
+    if (received && !wait) start_read(collector);
+}
+
 void xrg_aitoken_collector_update(XRGAITokenCollector *collector) {
     g_return_if_fail(collector != NULL);
+    collect(collector, FALSE);
+}
 
-    gint64 current_time = g_get_monotonic_time();
-    gdouble time_delta = (current_time - collector->last_update_time) / 1000000.0;  /* seconds */
+void xrg_aitoken_collector_update_sync(XRGAITokenCollector *collector) {
+    g_return_if_fail(collector != NULL);
+    collect(collector, TRUE);
+}
 
-    /* Update every 5 seconds instead of every call (reduces CPU load) */
-    if (time_delta < 5.0)
-        return;
+XRGDataset *xrg_aitoken_collector_get_ollama_dataset(XRGAITokenCollector *collector) {
+    g_return_val_if_fail(collector != NULL, NULL);
+    return collector->ollama_tokens_rate;
+}
 
-    guint64 prev_input = collector->stats.total_input_tokens;
-    guint64 prev_output = collector->stats.total_output_tokens;
-    gchar *prev_session_id = collector->current_session_id ? g_strdup(collector->current_session_id) : NULL;
-
-    /* Reset counters for fresh read */
-    collector->stats.total_input_tokens = 0;
-    collector->stats.total_output_tokens = 0;
-    collector->stats.claude_tokens = 0;
-    collector->stats.codex_tokens = 0;
-    collector->stats.gemini_tokens = 0;
-    collector->stats.other_tokens = 0;
-    collector->stats.hermes_tokens = 0;
-    collector->stats.hermes_input_tokens = 0;
-    collector->stats.hermes_output_tokens = 0;
-    collector->stats.hermes_cost_usd = 0.0;
-
-    /* Clear per-model tracking for fresh read */
-    if (collector->stats.model_tokens) {
-        g_hash_table_remove_all(collector->stats.model_tokens);
-    }
-    if (collector->stats.hermes_model_tokens) {
-        g_hash_table_remove_all(collector->stats.hermes_model_tokens);
-    }
-
-    /* === Read from Claude Code === */
-    gchar *claude_path = NULL;
-    if (collector->auto_detect) {
-        claude_path = auto_detect_claude_path();
-    } else if (collector->jsonl_path) {
-        claude_path = g_strdup(collector->jsonl_path);
-    }
-
-    if (claude_path) {
-        collector->stats.source_type = AITOKEN_SOURCE_JSONL;
-        read_jsonl_tokens(claude_path, &collector->stats, &collector->current_session_id);
-
-        /* Claude tokens = total from Claude JSONL */
-        collector->stats.claude_tokens = collector->stats.total_input_tokens + collector->stats.total_output_tokens;
-
-        g_free(collector->stats.source_path);
-        collector->stats.source_path = claude_path;
-    }
-
-    /* === Read from Codex CLI === */
-    gchar *codex_path = auto_detect_codex_path();
-    if (codex_path) {
-        guint64 codex_total = 0;
-        read_codex_tokens(codex_path, &codex_total, collector->stats.model_tokens);
-        collector->stats.codex_tokens = codex_total;
-
-        /* Add to totals (Codex doesn't provide input/output split) */
-        collector->stats.total_tokens += codex_total;
-
-        g_free(codex_path);
-    }
-
-    /* === Read from Gemini CLI === */
-    gchar *gemini_path = auto_detect_gemini_path();
-    if (gemini_path) {
-        guint64 gemini_total = 0;
-        read_gemini_tokens(gemini_path, &gemini_total, collector->stats.model_tokens);
-        collector->stats.gemini_tokens = gemini_total;
-
-        /* Add to totals */
-        collector->stats.total_tokens += gemini_total;
-
-        g_free(gemini_path);
-    }
-
-    /* === Read from Hermes agent (SQLite) === */
-    gchar *hermes_path = NULL;
-    if (collector->auto_detect) {
-        hermes_path = auto_detect_hermes_path();
-    } else if (collector->db_path) {
-        hermes_path = g_strdup(collector->db_path);
-    }
-    if (hermes_path) {
-        read_hermes_tokens(hermes_path, &collector->stats);
-
-        /* Hermes provides its own input/output split and authoritative cost */
-        collector->stats.total_tokens += collector->stats.hermes_tokens;
-        collector->hermes_cost.total_cost = collector->stats.hermes_cost_usd;
-
-        g_free(hermes_path);
-    }
-
-    /* Check if session changed (based on Claude session) */
-    gboolean session_changed = FALSE;
-    if (prev_session_id == NULL && collector->current_session_id != NULL) {
-        /* First session detected */
-        session_changed = TRUE;
-        collector->session_baseline_tokens = collector->stats.total_input_tokens + collector->stats.total_output_tokens;
-    } else if (prev_session_id && collector->current_session_id &&
-               strcmp(prev_session_id, collector->current_session_id) != 0) {
-        /* New session detected */
-        session_changed = TRUE;
-        collector->session_baseline_tokens = collector->stats.total_input_tokens + collector->stats.total_output_tokens;
-    }
-
-    g_free(prev_session_id);
-
-    /* Calculate session tokens (tokens in current session only) */
-    guint64 current_total = collector->stats.total_input_tokens + collector->stats.total_output_tokens;
-    if (current_total >= collector->session_baseline_tokens) {
-        guint64 session_total = current_total - collector->session_baseline_tokens;
-
-        /* Estimate input/output split based on current ratio */
-        if (collector->stats.total_tokens > 0 && session_total > 0) {
-            gdouble input_ratio = (gdouble)collector->stats.total_input_tokens / (collector->stats.total_input_tokens + collector->stats.total_output_tokens);
-            collector->stats.session_input_tokens = (guint64)(session_total * input_ratio);
-            collector->stats.session_output_tokens = session_total - collector->stats.session_input_tokens;
-        } else {
-            collector->stats.session_input_tokens = 0;
-            collector->stats.session_output_tokens = 0;
-        }
-    } else {
-        collector->stats.session_input_tokens = 0;
-        collector->stats.session_output_tokens = 0;
-    }
-
-    /* Recalculate total tokens (Claude input/output + Codex + Gemini + Hermes) */
-    collector->stats.total_tokens = collector->stats.total_input_tokens + collector->stats.total_output_tokens +
-                                    collector->stats.codex_tokens + collector->stats.gemini_tokens +
-                                    collector->stats.hermes_tokens;
-
-    /* Calculate rates (tokens per minute) */
-    gdouble input_rate = 0.0;
-    gdouble output_rate = 0.0;
-    gdouble claude_rate = 0.0;
-    gdouble codex_rate = 0.0;
-    gdouble gemini_rate = 0.0;
-    gdouble hermes_rate = 0.0;
-
-    if (time_delta > 0 && !session_changed) {
-        guint64 input_delta = collector->stats.total_input_tokens - prev_input;
-        guint64 output_delta = collector->stats.total_output_tokens - prev_output;
-
-        input_rate = (gdouble)input_delta / time_delta * 60.0;  /* per minute */
-        output_rate = (gdouble)output_delta / time_delta * 60.0;  /* per minute */
-
-        /* Per-provider rates */
-        if (collector->stats.claude_tokens > collector->prev_claude_tokens) {
-            claude_rate = (gdouble)(collector->stats.claude_tokens - collector->prev_claude_tokens) / time_delta * 60.0;
-        }
-        if (collector->stats.codex_tokens > collector->prev_codex_tokens) {
-            codex_rate = (gdouble)(collector->stats.codex_tokens - collector->prev_codex_tokens) / time_delta * 60.0;
-        }
-        if (collector->stats.gemini_tokens > collector->prev_gemini_tokens) {
-            gemini_rate = (gdouble)(collector->stats.gemini_tokens - collector->prev_gemini_tokens) / time_delta * 60.0;
-        }
-        if (collector->stats.hermes_tokens > collector->prev_hermes_tokens) {
-            hermes_rate = (gdouble)(collector->stats.hermes_tokens - collector->prev_hermes_tokens) / time_delta * 60.0;
-        }
-    }
-
-    /* Update previous values for next rate calculation */
-    collector->prev_claude_tokens = collector->stats.claude_tokens;
-    collector->prev_codex_tokens = collector->stats.codex_tokens;
-    collector->prev_gemini_tokens = collector->stats.gemini_tokens;
-    collector->prev_hermes_tokens = collector->stats.hermes_tokens;
-
-    /* Add to datasets - total */
-    xrg_dataset_add_value(collector->input_tokens_rate, input_rate);
-    xrg_dataset_add_value(collector->output_tokens_rate, output_rate);
-    xrg_dataset_add_value(collector->total_tokens_rate, input_rate + output_rate + codex_rate + gemini_rate + hermes_rate);
-
-    /* Add to datasets - per provider */
-    xrg_dataset_add_value(collector->claude_tokens_rate, claude_rate);
-    xrg_dataset_add_value(collector->codex_tokens_rate, codex_rate);
-    xrg_dataset_add_value(collector->gemini_tokens_rate, gemini_rate);
-    xrg_dataset_add_value(collector->hermes_tokens_rate, hermes_rate);
-
-    collector->last_update_time = current_time;
+guint64 xrg_aitoken_collector_get_ollama_tokens(XRGAITokenCollector *collector) {
+    g_return_val_if_fail(collector != NULL, 0);
+    return collector->stats.ollama_tokens;
 }
 
 /**
@@ -1404,11 +556,11 @@ void xrg_aitoken_collector_update_costs(XRGAITokenCollector *collector,
             prefs->aitoken_claude_output_price : 0.015;
 
         /* If we have per-model tokens, use model-specific pricing */
-        if (collector->stats.model_tokens && g_hash_table_size(collector->stats.model_tokens) > 0) {
+        if (collector->stats.claude_models && g_hash_table_size(collector->stats.claude_models) > 0) {
             collector->claude_cost.total_cost = 0.0;
             GHashTableIter iter;
             gpointer key, value;
-            g_hash_table_iter_init(&iter, collector->stats.model_tokens);
+            g_hash_table_iter_init(&iter, collector->stats.claude_models);
             while (g_hash_table_iter_next(&iter, &key, &value)) {
                 const gchar *model_name = (const gchar *)key;
                 ModelTokens *mt = (ModelTokens *)value;

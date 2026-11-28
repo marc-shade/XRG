@@ -61,12 +61,14 @@ typedef struct {
     /* Per-model tracking */
     GHashTable *model_tokens;  /* key: model name (gchar*), value: ModelTokens* */
     gchar *current_model;      /* Most recent model used */
+    GHashTable *claude_models; /* Claude-only input/output for pricing */
 
     /* Per-provider tracking */
     guint64 claude_tokens;     /* Claude Code tokens */
     guint64 codex_tokens;      /* OpenAI Codex tokens */
     guint64 gemini_tokens;     /* Google Gemini CLI tokens */
     guint64 other_tokens;      /* Other AI providers */
+    guint64 ollama_tokens;     /* Herdr local Codex input and output */
 
     /*
      * Hermes (https://github.com/...): a local agent framework that records
@@ -100,25 +102,16 @@ struct _XRGAITokenCollector {
     XRGDataset *gemini_tokens_rate;  /* Google Gemini tokens per minute */
     XRGDataset *hermes_tokens_rate;  /* Hermes tokens per minute */
 
+    XRGDataset *ollama_tokens_rate;
+    struct _XRGTokenMonitor *monitor;
+
     /* Configuration */
     gboolean auto_detect;
     gchar *jsonl_path;
     gchar *db_path;
     gchar *otel_endpoint;
 
-    /* Session tracking */
-    gchar *current_session_id;       /* Current Claude Code session ID */
-    guint64 session_baseline_tokens; /* Token count at session start */
-
-    /* Previous values for rate calculation (per provider) */
-    guint64 prev_claude_tokens;
-    guint64 prev_codex_tokens;
-    guint64 prev_gemini_tokens;
-    guint64 prev_hermes_tokens;
-
-    /* Update tracking */
     gint64 last_update_time;
-    guint64 prev_total_tokens;
 
     /* Cost tracking per provider */
     ProviderCostStats claude_cost;
@@ -148,6 +141,8 @@ void xrg_aitoken_collector_set_auto_detect(XRGAITokenCollector *collector, gbool
 
 /* Update methods */
 void xrg_aitoken_collector_update(XRGAITokenCollector *collector);
+/* Wait for source reads, for consumers without a GTK event loop. */
+void xrg_aitoken_collector_update_sync(XRGAITokenCollector *collector);
 
 /* Getters */
 guint64 xrg_aitoken_collector_get_total_tokens(XRGAITokenCollector *collector);
@@ -175,6 +170,9 @@ XRGDataset* xrg_aitoken_collector_get_claude_dataset(XRGAITokenCollector *collec
 XRGDataset* xrg_aitoken_collector_get_codex_dataset(XRGAITokenCollector *collector);
 XRGDataset* xrg_aitoken_collector_get_gemini_dataset(XRGAITokenCollector *collector);
 XRGDataset* xrg_aitoken_collector_get_hermes_dataset(XRGAITokenCollector *collector);
+
+XRGDataset* xrg_aitoken_collector_get_ollama_dataset(XRGAITokenCollector *collector);
+guint64 xrg_aitoken_collector_get_ollama_tokens(XRGAITokenCollector *collector);
 
 /* Hermes per-model tokens (key: model name, value: ModelTokens*) */
 GHashTable* xrg_aitoken_collector_get_hermes_model_tokens(XRGAITokenCollector *collector);
