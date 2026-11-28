@@ -17,7 +17,7 @@ XRG-Linux displays real-time graphs for:
 - **GPU Usage** - GPU utilization and memory (NVIDIA, AMD, Intel)
 - **Temperature** - CPU, GPU, and system sensors
 - **Battery** - Charge level, time remaining, health (laptops)
-- **AI Token Usage** - Live AI API token consumption
+- **AI Token Usage** - Recent token usage by local clients, shown in a stacked history and an optional vertical gauge
 
 ## Requirements
 
@@ -102,33 +102,17 @@ xrg-linux
 
 ## AI Token Monitoring
 
-XRG-Linux includes real-time monitoring of AI API token usage across multiple providers (auto-detected):
+The graph reads the current user’s local usage records in the background.
 
-| Provider | Data Source |
-|----------|-------------|
-| Claude Code | `~/.claude/projects/*/sessionid.jsonl` (JSONL) |
-| OpenAI Codex CLI | `~/.codex/sessions/` (JSONL) |
-| Google Gemini CLI | `~/.gemini/tmp/` (JSON) |
-| Hermes agents | `~/.hermes/state.db` (SQLite, per-model tokens + cost) |
+| Source | Measured usage |
+| --- | --- |
+| Claude Code | Completed usage records in project and nested subagent JSONL files under `~/.claude/projects/` |
+| Codex | Per-thread counts from the native `state_*.sqlite` under `CODEX_HOME` or `~/.codex`, with session rollouts on older installations |
+| Gemini CLI | Native session usage in `~/.gemini/tmp/` |
+| Hermes | Session and per-model counts and recorded costs in the default and profile `state.db` files under `~/.hermes/` |
+| Herdr local Codex | Reported input and output from the local `herdr-control/local-model-usage.sqlite3` counter when available |
 
-Hermes activity is broken out per model (every model the agent ran), with cost read straight from the Hermes database. (Ollama tracking is macOS-only for now.)
-
-### How It Works
-
-The AI Token monitor automatically detects and uses the best available data source:
-
-1. **JSONL Transcripts** (Primary - Universal)
-   - Source: `~/.claude/projects/*/sessionid.jsonl`
-   - Works with default Claude Code installation
-   - No configuration required
-
-2. **SQLite Database** (Fallback - Advanced)
-   - Source: `~/.claude/monitoring/claude_usage.db`
-   - For users with custom monitoring setups
-
-3. **OpenTelemetry** (Fallback - Advanced)
-   - Source: `http://localhost:8889/metrics`
-   - For users with OTel configured
+The vertical gauge compares the latest combined rate with the peak in the displayed history. The label shows tokens per second over the last ten seconds. XRG establishes a new baseline when sampling resumes after a long interruption. A neutral track means idle. A small burst can still fill one pixel after a large spike. The **Show activity bars** preference controls the gauge.
 
 ### Quick Start
 
@@ -138,7 +122,7 @@ The AI Token monitor automatically detects and uses the best available data sour
 4. Use Claude Code in another terminal
 5. Watch live token consumption in the graph
 
-No setup or configuration needed - it just works!
+The initial scan establishes a baseline. The gauge moves when a client reports new usage. Some clients report only at the end of a response.
 
 ### Per-Model Token Breakdown
 
@@ -146,8 +130,7 @@ No setup or configuration needed - it just works!
 
 **Visual Example:**
 ```
-AI Tokens
-Rate: 1234/s
+AI Tokens  1.2K tok/s
 Total: 4567890
 ─ By Model ─
 * claude-sonnet-4-5...: 3456789
@@ -237,7 +220,7 @@ xrg-linux/
 | GPU | NVML (NVIDIA), libdrm (AMD/Intel), `/sys/class/drm/` |
 | Temperature | lm-sensors library, `/sys/class/thermal/`, `/sys/class/hwmon/` |
 | Battery | UPower DBus API, `/sys/class/power_supply/` |
-| AI Tokens | `~/.claude/projects/*/sessionid.jsonl`, SQLite, HTTP |
+| AI Tokens | Local client session journals and SQLite counters |
 
 ## Packaging
 
@@ -336,3 +319,7 @@ Based on the original XRG by Gaucho Software, LLC.
 - **GitHub Repository:** https://github.com/marc-shade/XRG
 - **Issues:** https://github.com/marc-shade/XRG/issues
 - **Documentation:** https://github.com/marc-shade/XRG/wiki
+
+## Gaps / not covered
+
+The meter shows usage reported on this host. Uninstrumented Ollama calls and clients that do not expose usage records are outside its coverage.

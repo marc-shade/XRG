@@ -32,10 +32,12 @@
 #import "XRGDataSet.h"
 
 // Format a token count compactly (1500000 -> "1.5M", 2500 -> "2.5K").
-static NSString *XRGFormatTokenCount(UInt64 n) {
+static NSString *XRGFormatTokenCount(double n) {
+    if (n >= 1000000000) return [NSString stringWithFormat:@"%.1fB", n / 1000000000.0];
     if (n >= 1000000) return [NSString stringWithFormat:@"%.1fM", n / 1000000.0];
     if (n >= 1000)    return [NSString stringWithFormat:@"%.1fK", n / 1000.0];
-    return [NSString stringWithFormat:@"%llu", n];
+    if (n > 0 && n < 10 && n != round(n)) return [NSString stringWithFormat:@"%.1f", n];
+    return [NSString stringWithFormat:@"%.0f", n];
 }
 
 @implementation XRGAITokenView
@@ -43,7 +45,7 @@ static NSString *XRGFormatTokenCount(UInt64 n) {
 - (void)awakeFromNib {
     [super awakeFromNib];
 
-    tokenMiner = [[XRGAITokenMiner alloc] init];
+    if (!tokenMiner) tokenMiner = [XRGAITokenMiner new];
 
     parentWindow = (XRGGraphWindow *)[self window];
     if (!parentWindow) {
@@ -66,6 +68,7 @@ static NSString *XRGFormatTokenCount(UInt64 n) {
     }
 
     textRectHeight = [appSettings textRectHeight];
+    self.toolTip = @"Tokens per second over 10 seconds, or one update when the graph refreshes more slowly. The meter and graph share a scale.";
 
     NSUserDefaults *defs = [NSUserDefaults standardUserDefaults];
     m = [[XRGModule alloc] initWithName:@"AI Tokens" andReference:self];
@@ -100,7 +103,7 @@ static NSString *XRGFormatTokenCount(UInt64 n) {
 }
 
 - (void)updateMinSize {
-    [m setMinWidth:[@"Claude: 99999K tok/s" sizeWithAttributes:[appSettings alignRightAttributes]].width + 19 + 6];
+    [m setMinWidth:[@"AI Tokens  999.9M tok/s" sizeWithAttributes:[appSettings alignLeftAttributes]].width + 19 + 6];
     [m setMinHeight:[appSettings textRectHeight]];
 }
 
@@ -108,6 +111,51 @@ static NSString *XRGFormatTokenCount(UInt64 n) {
     if (!tokenMiner) return;  // Prevent crash if miner not initialized
     [tokenMiner getLatestTokenInfo];
     [self setNeedsDisplay:YES];
+}
+
+- (NSString *)rateLabel {
+    if (![appSettings aiTokensShowRate]) return @"AI Tokens";
+    return [NSString stringWithFormat:@"AI Tokens  %@ tok/s", XRGFormatTokenCount([tokenMiner totalTokenRate])];
+}
+
+- (NSArray<NSColor *> *)providerColors {
+    NSColor *claude = [appSettings graphFG1Color] ?: NSColor.clearColor;
+    NSColor *codex = [appSettings graphFG2Color] ?: NSColor.clearColor;
+    NSColor *gemini = [appSettings graphFG3Color] ?: NSColor.clearColor;
+    NSColor *ollama = [gemini blendedColorWithFraction:0.5 ofColor:claude] ?: gemini;
+    NSColor *hermes = [codex blendedColorWithFraction:0.5 ofColor:gemini] ?: codex;
+    return @[claude, codex, gemini, ollama, hermes];
+}
+
+- (NSRect)rateMeterRectForGraph:(NSRect)graphRect {
+    return NSMakeRect(NSMaxX(graphRect) + 2, NSMinY(graphRect), 8, NSHeight(graphRect));
+}
+
+- (void)drawRateMeter:(NSRect)meter peak:(CGFloat)peak colors:(NSArray<NSColor *> *)colors {
+    [[[appSettings textColor] colorWithAlphaComponent:0.25] setFill];
+    NSRectFillUsingOperation(meter, NSCompositingOperationSourceOver);
+
+    CGFloat rates[] = {[tokenMiner claudeTokenRate], [tokenMiner codexTokenRate], [tokenMiner geminiTokenRate],
+                      [tokenMiner ollamaTokenRate], [tokenMiner hermesTokenRate]};
+    CGFloat total = [tokenMiner totalTokenRate];
+    if (total <= 0 || NSHeight(meter) <= 0) return;
+    // Keep a nonzero sample visible below one point on the shared history scale.
+    CGFloat height = MIN(NSHeight(meter), MAX(1, NSHeight(meter) * total / MAX(peak, total)));
+    CGFloat y = NSMinY(meter);
+    CGFloat cumulative = 0;
+    for (NSUInteger i = 0; i < sizeof(rates) / sizeof(rates[0]); i++) {
+        cumulative += rates[i];
+        CGFloat nextY = NSMinY(meter) + height * cumulative / total;
+        [colors[i] setFill];
+        NSRectFillUsingOperation(NSMakeRect(NSMinX(meter), y, NSWidth(meter), nextY - y), NSCompositingOperationSourceOver);
+        y = nextY;
+    }
+}
+
+- (NSRect)textRectBesideMeter:(NSRect)meter {
+    NSRect rect = [self paddedTextRect];
+    rect.size.width = MAX(0, NSMinX(meter) - 2 - NSMinX(rect));
+    return rect;
 }
 
 - (void)drawRect:(NSRect)rect {
@@ -134,13 +182,12 @@ static NSString *XRGFormatTokenCount(UInt64 n) {
     gc.shouldAntialias = [appSettings antiAliasing];
 
     // Draw the token usage graphs
-    NSColor *claudeColor = [appSettings graphFG1Color];
-    NSColor *codexColor = [appSettings graphFG2Color];
-    NSColor *geminiColor = [appSettings graphFG3Color];
-    // Ollama uses a blend of FG1 and FG3 (orange-ish local AI)
-    NSColor *ollamaColor = [[appSettings graphFG3Color] blendedColorWithFraction:0.5 ofColor:[appSettings graphFG1Color]];
-    // Hermes uses a blend of FG2 and FG3 (distinct from the others)
-    NSColor *hermesColor = [[appSettings graphFG2Color] blendedColorWithFraction:0.5 ofColor:[appSettings graphFG3Color]];
+    NSArray<NSColor *> *colors = [self providerColors];
+    NSColor *claudeColor = colors[0];
+    NSColor *codexColor = colors[1];
+    NSColor *geminiColor = colors[2];
+    NSColor *ollamaColor = colors[3];
+    NSColor *hermesColor = colors[4];
 
     NSRect graphRect = NSMakeRect(0, 0, numSamples, graphSize.height - textRectHeight);
     NSInteger graphStyle = [appSettings graphStyle];
@@ -236,45 +283,8 @@ static NSString *XRGFormatTokenCount(UInt64 n) {
             break;
     }
 
-    // Draw current rate indicator on the right side
-    NSRect indicatorRect = NSMakeRect(numSamples, 0, 2, graphSize.height - textRectHeight);
-    [[appSettings borderColor] set];
-    NSRectFill(indicatorRect);
-
-    indicatorRect.origin.x += 2;
-    indicatorRect.size.width = 8;
-
-    // Draw Claude rate
-    CGFloat indicatorTotalRate = [tokenMiner totalTokenRate];
-    if (indicatorTotalRate > 0) {
-        indicatorRect.size.height = (CGFloat)[tokenMiner claudeTokenRate] / indicatorTotalRate * (graphSize.height - textRectHeight);
-        [claudeColor set];
-        NSRectFill(indicatorRect);
-
-        // Draw Codex rate
-        indicatorRect.origin.y += indicatorRect.size.height;
-        indicatorRect.size.height = (CGFloat)[tokenMiner codexTokenRate] / indicatorTotalRate * (graphSize.height - textRectHeight);
-        [codexColor set];
-        NSRectFill(indicatorRect);
-
-        // Draw Gemini rate
-        indicatorRect.origin.y += indicatorRect.size.height;
-        indicatorRect.size.height = (CGFloat)[tokenMiner geminiTokenRate] / indicatorTotalRate * (graphSize.height - textRectHeight);
-        [geminiColor set];
-        NSRectFill(indicatorRect);
-
-        // Draw Ollama rate
-        indicatorRect.origin.y += indicatorRect.size.height;
-        indicatorRect.size.height = (CGFloat)[tokenMiner ollamaTokenRate] / indicatorTotalRate * (graphSize.height - textRectHeight);
-        [ollamaColor set];
-        NSRectFill(indicatorRect);
-
-        // Draw Hermes rate
-        indicatorRect.origin.y += indicatorRect.size.height;
-        indicatorRect.size.height = (CGFloat)[tokenMiner hermesTokenRate] / indicatorTotalRate * (graphSize.height - textRectHeight);
-        [hermesColor set];
-        NSRectFill(indicatorRect);
-    }
+    NSRect meter = [self rateMeterRectForGraph:graphRect];
+    [self drawRateMeter:meter peak:maxValue colors:colors];
 
     // Draw provider color legend at top-right of graph area
     NSDictionary *legendAttributes = @{
@@ -317,7 +327,7 @@ static NSString *XRGFormatTokenCount(UInt64 n) {
         }
 
         // Ollama legend entry
-        if ([tokenMiner ollamaAvailable]) {
+        if (tokenMiner.ollamaAvailable || tokenMiner.totalOllamaTokens > 0) {
             NSRect ollamaBox = NSMakeRect(legendX, legendY, legendBoxSize, legendBoxSize);
             [ollamaColor set];
             NSRectFill(ollamaBox);
@@ -340,25 +350,16 @@ static NSString *XRGFormatTokenCount(UInt64 n) {
     XRGAITokensObserver *observer = [XRGAITokensObserver shared];
 
     // Get user preferences
-    BOOL showRate = settings.aiTokensShowRate;
     BOOL showBreakdown = settings.aiTokensShowBreakdown;
     BOOL aggregateByModel = settings.aiTokensAggregateByModel;
     BOOL aggregateByProvider = settings.aiTokensAggregateByProvider;
     NSInteger dailyBudget = settings.aiTokensDailyBudget;
 
-    [label appendString:@"AI Tokens"];
+    [label appendString:[self rateLabel]];
 
     // Get Observer data
     NSUInteger sessionTotal = observer.sessionTotalTokens;
     NSUInteger dailyTotal = observer.dailyTotalTokens;
-
-    // Get per-provider rates
-    UInt32 claudeRate = [tokenMiner claudeTokenRate];
-    UInt32 codexRate = [tokenMiner codexTokenRate];
-    UInt32 geminiRate = [tokenMiner geminiTokenRate];
-    UInt32 ollamaRate = [tokenMiner ollamaTokenRate];
-    UInt32 hermesRate = [tokenMiner hermesTokenRate];
-    UInt32 totalRate = claudeRate + codexRate + geminiRate + ollamaRate + hermesRate;
 
     // Get per-provider totals
     UInt64 claudeTotal = [tokenMiner totalClaudeTokens];
@@ -510,15 +511,6 @@ static NSString *XRGFormatTokenCount(UInt64 n) {
     // (On-graph "API Cost" section removed per request. Cost data is still
     //  tracked by the miner and shown in the right-click "Cost Intelligence" menu.)
 
-    // Show current rate if enabled
-    if (showRate && totalRate > 0) {
-        if (totalRate >= 1000) {
-            [label appendFormat:@"\nRate: %uK/s", totalRate / 1000];
-        } else {
-            [label appendFormat:@"\nRate: %u/s", totalRate];
-        }
-    }
-
     // Show session totals
     if (sessionTotal >= 1000000) {
         [label appendFormat:@"\nSession: %luM", (unsigned long)(sessionTotal / 1000000)];
@@ -597,7 +589,7 @@ static NSString *XRGFormatTokenCount(UInt64 n) {
         }
     }
 
-    [self drawLeftText:label centerText:nil rightText:nil inRect:[self paddedTextRect]];
+    [self drawLeftText:label centerText:nil rightText:nil inRect:[self textRectBesideMeter:meter]];
     gc.shouldAntialias = YES;
 }
 
@@ -606,7 +598,7 @@ static NSString *XRGFormatTokenCount(UInt64 n) {
     NSGraphicsContext *gc = [NSGraphicsContext currentContext];
     gc.shouldAntialias = [appSettings antiAliasing];
 
-    NSRect graphRect = NSMakeRect(0, 0, rect.size.width, rect.size.height);
+    NSRect graphRect = NSMakeRect(0, 0, numSamples, rect.size.height);
 
     // Reuse cached dataset to avoid memory allocations
     XRGDataSet *claudeData = [tokenMiner claudeTokenData];
@@ -634,7 +626,11 @@ static NSString *XRGFormatTokenCount(UInt64 n) {
     CGFloat maxValue = [cachedTotalData max];
     if (maxValue == 0) maxValue = 1000;
 
-    [self drawGraphWithDataFromDataSet:cachedTotalData maxValue:maxValue inRect:graphRect flipped:NO filled:YES color:[appSettings graphFG1Color]];
+    NSArray<NSColor *> *colors = [self providerColors];
+    [self drawGraphWithDataFromDataSet:cachedTotalData maxValue:maxValue inRect:graphRect flipped:NO filled:YES color:colors[0]];
+    NSRect meter = [self rateMeterRectForGraph:graphRect];
+    [self drawRateMeter:meter peak:maxValue colors:colors];
+    [self drawLeftText:[self rateLabel] centerText:nil rightText:nil inRect:[self textRectBesideMeter:meter]];
 }
 
 #pragma mark - Context Menu

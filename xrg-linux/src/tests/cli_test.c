@@ -4,6 +4,7 @@
  * Tests all collectors without GTK for debugging and verification.
  * Usage: xrg-cli-test [options]
  *   -l, --loop        Run continuously with 1-second updates
+ *       --step        Take the next loop sample on a newline from stdin
  *   -n, --iterations  Number of iterations (default: 1, 0 = infinite)
  *   -v, --verbose     Verbose output with all metrics
  *   -m, --module      Test specific module
@@ -306,20 +307,19 @@ static void test_battery(gboolean verbose) {
 }
 
 /* Test AI Token collector */
-static void test_aitoken(gboolean verbose) {
+static void test_aitoken(XRGAITokenCollector *ai, gboolean verbose) {
     CHECKPOINT("AI Token Collector");
     (void)verbose;
 
-    printf("[1/3] Creating AI Token collector...\n");
-    XRGAITokenCollector *ai = xrg_aitoken_collector_new(HISTORY_SIZE);
+    printf("[1/3] Checking AI Token collector...\n");
     if (!ai) {
         printf("  ERROR: Failed to create AI Token collector\n");
         return;
     }
-    printf("  OK: AI Token collector created\n");
+    printf("  OK: AI Token collector available\n");
 
     printf("[2/3] Updating AI Token collector...\n");
-    xrg_aitoken_collector_update(ai);
+    xrg_aitoken_collector_update_sync(ai);
     printf("  OK: Update complete\n");
 
     printf("[3/3] Reading AI Token data...\n");
@@ -336,6 +336,11 @@ static void test_aitoken(gboolean verbose) {
     printf("  Input: %lu tokens\n", (unsigned long)input);
     printf("  Output: %lu tokens\n", (unsigned long)output);
     printf("  Rate: %.1f tokens/min\n", rate);
+
+    printf("  Provider totals: Claude=%" G_GUINT64_FORMAT " Codex=%" G_GUINT64_FORMAT
+           " Gemini=%" G_GUINT64_FORMAT " Ollama=%" G_GUINT64_FORMAT " Hermes=%" G_GUINT64_FORMAT "\n",
+           ai->stats.claude_tokens, ai->stats.codex_tokens, ai->stats.gemini_tokens,
+           ai->stats.ollama_tokens, ai->stats.hermes_tokens);
 
     /* Hermes agent (SQLite ~/.hermes/state.db) */
     guint64 hermes = xrg_aitoken_collector_get_hermes_tokens(ai);
@@ -361,8 +366,7 @@ static void test_aitoken(gboolean verbose) {
         printf("  Hermes: (no ~/.hermes/state.db data)\n");
     }
 
-    xrg_aitoken_collector_free(ai);
-    printf("  OK: AI Token collector freed\n");
+    fflush(stdout);
 }
 
 /* Test Process collector */
@@ -466,6 +470,7 @@ static void print_usage(const char *prog) {
     printf("Usage: %s [options]\n", prog);
     printf("\nOptions:\n");
     printf("  -l, --loop         Run continuously with 1-second updates\n");
+    printf("      --step         Take the next loop sample on a newline from stdin\n");
     printf("  -n, --iterations N Number of iterations (default: 1, 0 = infinite)\n");
     printf("  -v, --verbose      Verbose output with all metrics\n");
     printf("  -m, --module NAME  Test specific module:\n");
@@ -482,6 +487,7 @@ static void print_usage(const char *prog) {
 
 int main(int argc, char *argv[]) {
     gboolean loop = FALSE;
+    gboolean step = FALSE;
     gboolean verbose = FALSE;
     gint iterations = 1;
     const gchar *module = NULL;
@@ -493,6 +499,9 @@ int main(int argc, char *argv[]) {
             return 0;
         } else if (strcmp(argv[i], "-l") == 0 || strcmp(argv[i], "--loop") == 0) {
             loop = TRUE;
+        } else if (strcmp(argv[i], "--step") == 0) {
+            loop = TRUE;
+            step = TRUE;
         } else if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--verbose") == 0) {
             verbose = TRUE;
         } else if ((strcmp(argv[i], "-n") == 0 || strcmp(argv[i], "--iterations") == 0) && i + 1 < argc) {
@@ -514,6 +523,7 @@ int main(int argc, char *argv[]) {
     printf("║           XRG CLI Test Utility                    ║\n");
     printf("╚═══════════════════════════════════════════════════╝\n\n");
 
+    XRGAITokenCollector *ai = (!module || !strcmp(module, "aitoken")) ? xrg_aitoken_collector_new(HISTORY_SIZE) : NULL;
     gint iteration = 0;
     do {
         if (loop && (iterations == 0 || iterations > 1)) {
@@ -532,7 +542,7 @@ int main(int argc, char *argv[]) {
             test_gpu(verbose);
             test_sensors(verbose);
             test_battery(verbose);
-            test_aitoken(verbose);
+            test_aitoken(ai, verbose);
             test_process(verbose);
             test_tpu(verbose);
         } else {
@@ -544,7 +554,7 @@ int main(int argc, char *argv[]) {
             else if (strcmp(module, "gpu") == 0) test_gpu(verbose);
             else if (strcmp(module, "sensors") == 0) test_sensors(verbose);
             else if (strcmp(module, "battery") == 0) test_battery(verbose);
-            else if (strcmp(module, "aitoken") == 0) test_aitoken(verbose);
+            else if (strcmp(module, "aitoken") == 0) test_aitoken(ai, verbose);
             else if (strcmp(module, "process") == 0) test_process(verbose);
             else if (strcmp(module, "tpu") == 0) test_tpu(verbose);
             else {
@@ -556,11 +566,18 @@ int main(int argc, char *argv[]) {
         iteration++;
 
         if (loop && running && (iterations == 0 || iteration < iterations)) {
-            sleep(1);
+            if (step) {
+                fflush(stdout);
+                if (getchar() != '\n')
+                    break;
+            } else {
+                sleep(1);
+            }
         }
 
     } while (loop && running && (iterations == 0 || iteration < iterations));
 
+    xrg_aitoken_collector_free(ai);
     SEPARATOR();
     printf("All tests completed successfully!\n");
     printf("Iterations: %d\n", iteration);

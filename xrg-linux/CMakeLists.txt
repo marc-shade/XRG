@@ -60,6 +60,7 @@ set(COLLECTOR_SOURCES
     src/collectors/sensors_collector.c
     src/collectors/battery_collector.c
     src/collectors/aitoken_collector.c
+    src/collectors/aitoken_sources.c
     src/collectors/process_collector.c
     src/collectors/tpu_collector.c
 )
@@ -75,6 +76,7 @@ set(WIDGET_SOURCES
     src/widgets/sensors_widget.c
     src/widgets/battery_widget.c
     src/widgets/aitoken_widget.c
+    src/widgets/aitoken_plot.c
     src/widgets/process_widget.c
     src/widgets/tpu_widget.c
 )

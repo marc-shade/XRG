@@ -186,13 +186,11 @@ void xrg_preferences_set_defaults(XRGPreferences *prefs) {
     prefs->temperature_units = XRG_TEMP_CELSIUS;  /* Default to Celsius */
 
     /* AI Token settings */
-    gchar *home = g_strdup(g_get_home_dir());
-    prefs->aitoken_jsonl_path = g_build_filename(home, ".claude", "projects", NULL);
-    prefs->aitoken_db_path = g_build_filename(home, ".claude", "monitoring", "claude_usage.db", NULL);
+    g_clear_pointer(&prefs->aitoken_jsonl_path, g_free);
+    g_clear_pointer(&prefs->aitoken_db_path, g_free);
     prefs->aitoken_otel_endpoint = g_strdup("http://localhost:8889/metrics");
     prefs->aitoken_auto_detect = TRUE;
     prefs->aitoken_show_model_breakdown = FALSE;  /* Default to grouped total */
-    g_free(home);
 
     /* AI Token billing settings - default to cap-based (subscription) */
     prefs->aitoken_claude_billing_mode = XRG_AITOKEN_BILLING_CAP;
@@ -394,6 +392,12 @@ gboolean xrg_preferences_load(XRGPreferences *prefs) {
     prefs->temperature_units = g_key_file_get_integer(prefs->keyfile, "Temperature", "units", NULL);
 
     /* Load AI Token settings */
+    g_free(prefs->aitoken_jsonl_path);
+    prefs->aitoken_jsonl_path = g_key_file_get_string(prefs->keyfile, "AIToken", "jsonl_path", NULL);
+    g_free(prefs->aitoken_db_path);
+    prefs->aitoken_db_path = g_key_file_get_string(prefs->keyfile, "AIToken", "db_path", NULL);
+    if (g_key_file_has_key(prefs->keyfile, "AIToken", "auto_detect", NULL))
+        prefs->aitoken_auto_detect = g_key_file_get_boolean(prefs->keyfile, "AIToken", "auto_detect", NULL);
     prefs->aitoken_show_model_breakdown = g_key_file_get_boolean(prefs->keyfile, "AIToken", "show_model_breakdown", NULL);
 
     /* Load AI Token billing settings */
@@ -609,6 +613,9 @@ gboolean xrg_preferences_save(XRGPreferences *prefs) {
     g_key_file_set_integer(prefs->keyfile, "Temperature", "units", prefs->temperature_units);
 
     /* Save AI Token settings */
+    g_key_file_set_string(prefs->keyfile, "AIToken", "jsonl_path", prefs->aitoken_jsonl_path ? prefs->aitoken_jsonl_path : "");
+    g_key_file_set_string(prefs->keyfile, "AIToken", "db_path", prefs->aitoken_db_path ? prefs->aitoken_db_path : "");
+    g_key_file_set_boolean(prefs->keyfile, "AIToken", "auto_detect", prefs->aitoken_auto_detect);
     g_key_file_set_boolean(prefs->keyfile, "AIToken", "show_model_breakdown", prefs->aitoken_show_model_breakdown);
 
     /* Save AI Token billing settings */

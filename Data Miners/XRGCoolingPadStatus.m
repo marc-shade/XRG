@@ -6,6 +6,8 @@
 @property BOOL configured;
 @property (copy) NSString *controllerState;
 @property (nullable) NSNumber *commandedRPM;
+@property (nullable) NSNumber *measuredRPM;
+@property BOOL airflowTestAvailable;
 @end
 
 static BOOL XRGRealNumber(id value) {
@@ -58,6 +60,8 @@ static BOOL XRGBool(id value) {
 
 - (void)refresh {
     self.commandedRPM = nil;
+    self.measuredRPM = nil;
+    self.airflowTestAvailable = NO;
     NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches/padctl/status.json"];
     NSError *error = nil;
     NSDictionary *attributes = [NSFileManager.defaultManager attributesOfItemAtPath:path error:&error];
@@ -81,7 +85,30 @@ static BOOL XRGBool(id value) {
     if (![json[@"connected"] boolValue]) { self.controllerState = @"Disconnected"; return; }
     id rpm = json[@"fan_commanded_rpm"];
     self.commandedRPM = XRGRealNumber(rpm) ? rpm : nil;
-    self.controllerState = [json[@"error"] isKindOfClass:NSString.class] ? @"Failsafe" : @"Automatic";
-    if (!self.commandedRPM) self.controllerState = @"Awaiting acknowledgement";
+    id measured = json[@"fan_measured_rpm"];
+    if (XRGRealNumber(measured) && [measured doubleValue] >= 0 &&
+        [measured doubleValue] <= UINT32_MAX && floor([measured doubleValue]) == [measured doubleValue]) {
+        self.measuredRPM = measured;
+    }
+    if ([json[@"error"] isKindOfClass:NSString.class]) self.controllerState = @"Failsafe";
+    else if (!self.commandedRPM) self.controllerState = @"Awaiting acknowledgement";
+    else if (XRGBool(json[@"airflow_test_active"]) && [json[@"airflow_test_active"] boolValue]) self.controllerState = @"Airflow test";
+    else {
+        self.controllerState = @"Automatic";
+        self.airflowTestAvailable = XRGBool(json[@"airflow_test_available"]) &&
+            [json[@"airflow_test_available"] boolValue] && self.commandedRPM.integerValue < 3000;
+    }
+}
+
+- (BOOL)requestAirflowTest:(NSError **)error {
+    [self refresh];
+    if (!self.airflowTestAvailable) {
+        if (error) *error = [NSError errorWithDomain:@"XRGCoolingPadStatus" code:2 userInfo:@{
+            NSLocalizedDescriptionKey:@"The airflow check needs a connected automatic controller with a target below 3,000 rpm."
+        }];
+        return NO;
+    }
+    NSString *marker = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches/padctl/airflow-test"];
+    return [[NSData data] writeToFile:marker options:NSDataWritingAtomic error:error];
 }
 @end
