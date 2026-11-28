@@ -29,6 +29,8 @@
 #import "XRGAITokensObserver.h"
 #import "definitions.h"
 #import <sqlite3.h>
+#import <CoreServices/CoreServices.h>
+#import <sys/stat.h>
 
 // ============================================================================
 // MODEL PRICING DATABASE (per 1M tokens, USD)
@@ -192,12 +194,210 @@ static const double kCodexDefaultOutputPrice = 10.0;
 static const double kGeminiDefaultInputPrice = 0.10;  // 2.0 Flash (default)
 static const double kGeminiDefaultOutputPrice = 0.40;
 
+// Cursor positions always end at a newline. A writer may append half a JSON object.
+@interface XRGUsageCursor : NSObject
+@property (nonatomic) ino_t inode;
+@property (nonatomic) dev_t device;
+@property (nonatomic) off_t offset;
+@property (nonatomic) UInt64 cumulative;
+@end
+@implementation XRGUsageCursor
+@end
+
+static NSDictionary *XRGDictionary(id value) {
+    return [value isKindOfClass:NSDictionary.class] ? value : nil;
+}
+
+static UInt64 XRGCount(id value) {
+    return [value isKindOfClass:NSNumber.class] && [value longLongValue] > 0 ? [value unsignedLongLongValue] : 0;
+}
+
+// Each index is accessed only by its serial I/O queue. Remember Claude response
+// IDs across files because forks and tool blocks can repeat the same response.
+@interface XRGUsageIndex : NSObject {
+    NSMutableDictionary<NSString *, XRGUsageCursor *> *cursors;
+    NSMutableDictionary<NSString *, NSArray<NSNumber *> *> *responses;
+    NSISO8601DateFormatter *fractionalDate, *wholeDate;
+}
+@property (nonatomic, readonly) UInt64 input, output, total, live;
+@property (nonatomic) BOOL tracking;
+@property (nonatomic, readonly) double cost;
+- (void)readPath:(NSString *)path claude:(BOOL)claude;
+@end
+
+@implementation XRGUsageIndex
+- (instancetype)init {
+    if ((self = [super init])) {
+        cursors = [NSMutableDictionary dictionary];
+        responses = [NSMutableDictionary dictionary];
+        wholeDate = [NSISO8601DateFormatter new];
+        fractionalDate = [NSISO8601DateFormatter new];
+        fractionalDate.formatOptions = NSISO8601DateFormatWithInternetDateTime | NSISO8601DateFormatWithFractionalSeconds;
+    }
+    return self;
+}
+
+- (BOOL)isLiveRecord:(NSDictionary *)row {
+    if (!_tracking || ![row[@"timestamp"] isKindOfClass:NSString.class]) return NO;
+    NSDate *date = [fractionalDate dateFromString:row[@"timestamp"]] ?: [wholeDate dateFromString:row[@"timestamp"]];
+    if (!date) return NO;
+    NSTimeInterval age = -date.timeIntervalSinceNow;
+    return age >= -1.0 && age < 10.0;
+}
+
+- (void)addClaudeRecord:(NSDictionary *)row path:(NSString *)path at:(off_t)position continuing:(BOOL)continuing {
+    if (![row[@"type"] isEqual:@"assistant"]) return;
+    NSDictionary *message = XRGDictionary(row[@"message"]);
+    NSDictionary *usage = XRGDictionary(message[@"usage"]);
+    if (!usage) return;
+    NSString *key = [message[@"id"] isKindOfClass:NSString.class] ? message[@"id"] : nil;
+    if (key.length && [row[@"requestId"] isKindOfClass:NSString.class])
+        key = [NSString stringWithFormat:@"%@/%@", row[@"requestId"], key];
+    if (!key.length && [row[@"uuid"] isKindOfClass:NSString.class]) key = row[@"uuid"];
+    if (!key.length) key = [NSString stringWithFormat:@"%@:%lld", path, position];
+    UInt64 input = XRGCount(usage[@"input_tokens"]) + XRGCount(usage[@"cache_read_input_tokens"]) +
+                   XRGCount(usage[@"cache_creation_input_tokens"]);
+    UInt64 output = XRGCount(usage[@"output_tokens"]);
+    NSArray *old = responses[key];
+    UInt64 previousInput = [old.firstObject unsignedLongLongValue];
+    UInt64 previousOutput = [old.lastObject unsignedLongLongValue];
+    // A later block may contain a more complete cumulative usage report.
+    UInt64 addedInput = MAX(previousInput, input) - previousInput;
+    UInt64 addedOutput = MAX(previousOutput, output) - previousOutput;
+    if (!addedInput && !addedOutput) return;
+    responses[key] = @[@(previousInput + addedInput), @(previousOutput + addedOutput)];
+    _input += addedInput;
+    _output += addedOutput;
+    _total += addedInput + addedOutput;
+    if (_tracking && (continuing || [self isLiveRecord:row])) _live += addedInput + addedOutput;
+    XRGModelPricing pricing = getClaudeModelPricing([message[@"model"] isKindOfClass:NSString.class] ? message[@"model"] : nil);
+    _cost += (addedInput * pricing.inputPrice + addedOutput * pricing.outputPrice) / 1e6;
+}
+
+- (void)readPath:(NSString *)path claude:(BOOL)claude {
+    struct stat st;
+    const char *filePath = path.fileSystemRepresentation;
+    if (lstat(filePath, &st) != 0 || !S_ISREG(st.st_mode)) return;
+    XRGUsageCursor *cursor = cursors[path];
+    if (cursor && cursor.inode == st.st_ino && cursor.device == st.st_dev && cursor.offset == st.st_size) return;
+    FILE *file = fopen(filePath, "r");
+    if (!file) return;
+    if (fstat(fileno(file), &st) != 0 || !S_ISREG(st.st_mode)) { fclose(file); return; }
+    BOOL continuing = cursor && cursor.inode == st.st_ino && cursor.device == st.st_dev && st.st_size >= cursor.offset;
+    if (!continuing) {
+        if (!claude && cursor) _total -= cursor.cumulative;
+        cursor = [XRGUsageCursor new];
+        cursor.device = st.st_dev;
+        cursor.inode = st.st_ino;
+        cursors[path] = cursor;
+    }
+    if (fseeko(file, cursor.offset, SEEK_SET) == 0) {
+        char *line = NULL;
+        size_t cap = 0;
+        ssize_t n;
+        while ((n = getline(&line, &cap, file)) > 0) {
+            if (line[n - 1] != '\n') break;
+            off_t start = cursor.offset;
+            cursor.offset += n;
+            if (claude ? !memmem(line, n, "\"usage\"", 7)
+                       : !memmem(line, n, "\"total_token_usage\"", 19) && !memmem(line, n, "\"thread_token_usage\"", 20)) continue;
+            @autoreleasepool {
+                NSData *data = [NSData dataWithBytesNoCopy:line length:n freeWhenDone:NO];
+                NSDictionary *row = XRGDictionary([NSJSONSerialization JSONObjectWithData:data options:0 error:NULL]);
+                if (claude) {
+                    [self addClaudeRecord:row path:path at:start continuing:continuing];
+                } else {
+                    NSDictionary *payload = XRGDictionary(row[@"payload"]);
+                    NSDictionary *usage = nil;
+                    if ([row[@"type"] isEqual:@"token_usage_record"])
+                        usage = XRGDictionary(payload[@"thread_token_usage"]);
+                    else if ([row[@"type"] isEqual:@"event_msg"] && [payload[@"type"] isEqual:@"token_count"])
+                        usage = XRGDictionary(XRGDictionary(payload[@"info"])[@"total_token_usage"]);
+                    if (!usage) continue;
+                    UInt64 count = XRGCount(usage[@"total_tokens"]);
+                    if (!count) count = XRGCount(usage[@"input_tokens"]) + XRGCount(usage[@"output_tokens"]);
+                    if (count > cursor.cumulative) {
+                        UInt64 added = count - cursor.cumulative;
+                        _total += added;
+                        if (_tracking && (continuing || [self isLiveRecord:row])) {
+                            NSDictionary *turn = XRGDictionary(payload[@"usage"]) ?: XRGDictionary(XRGDictionary(payload[@"info"])[@"last_token_usage"]);
+                            _live += cursor.cumulative ? added : MIN(added, XRGCount(turn[@"total_tokens"]));
+                        }
+                        cursor.cumulative = count;
+                    }
+                }
+            }
+        }
+        free(line);
+    }
+    fclose(file);
+}
+@end
+
+// SQLite can see a short-lived thread for the first time after its first request.
+// An ordinary new thread starts at zero. Forks can copy older usage rows, so
+// count only response receipts attributed to the new thread itself.
+static UInt64 XRGFirstCodexUsage(NSString *path, NSString *thread, UInt64 limit) {
+    FILE *f = fopen(path.fileSystemRepresentation, "r");
+    if (!f) return 0;
+    char *line = NULL;
+    size_t cap = 0;
+    ssize_t n;
+    UInt64 owned = 0;
+    NSMutableSet *seen = [NSMutableSet set];
+    while ((n = getline(&line, &cap, f)) > 0 && owned < limit) {
+        if (line[n-1] != '\n') break;
+        if (!memmem(line, n, "\"session_meta\"", 14) && !memmem(line, n, "\"token_usage_record\"", 20)) continue;
+        @autoreleasepool {
+            NSDictionary *r = XRGDictionary([NSJSONSerialization JSONObjectWithData:
+                [NSData dataWithBytesNoCopy:line length:n freeWhenDone:NO] options:0 error:NULL]);
+            NSDictionary *p = XRGDictionary(r[@"payload"]);
+            if ([r[@"type"] isEqual:@"session_meta"] && [p[@"id"] isEqual:thread] &&
+                ![p[@"forked_from_id"] isKindOfClass:NSString.class] &&
+                ![p[@"parent_thread_id"] isKindOfClass:NSString.class]) {
+                owned = limit; break;
+            }
+            if (![r[@"type"] isEqual:@"token_usage_record"] || ![p[@"thread_id"] isEqual:thread]) continue;
+            NSString *response = p[@"response_id"];
+            if (![response isKindOfClass:NSString.class] || [seen containsObject:response]) continue;
+            [seen addObject:response];
+            owned += XRGCount(XRGDictionary(p[@"usage"])[@"total_tokens"]);
+        }
+    }
+    free(line);
+    fclose(f);
+    return MIN(owned, limit);
+}
+
+typedef void (^XRGJournalEvents)(NSArray<NSString *> *, BOOL);
+static void XRGJournalChanged(ConstFSEventStreamRef stream, void *context, size_t count,
+                              void *paths, const FSEventStreamEventFlags flags[], const FSEventStreamEventId ids[]) {
+    BOOL rescan = NO;
+    for (size_t i = 0; i < count; ++i)
+        if (flags[i] & (kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagRootChanged)) rescan = YES;
+    ((__bridge XRGJournalEvents)context)((__bridge NSArray *)paths, rescan);
+}
+
+
 @interface XRGAITokenMiner ()
 - (NSData *)xrg_syncDataForRequest:(NSURLRequest *)request returningResponse:(NSHTTPURLResponse * _Nullable __autoreleasing *)response error:(NSError * _Nullable __autoreleasing *)error;
 - (void)calculateCosts;
 @end
 
-@implementation XRGAITokenMiner
+@implementation XRGAITokenMiner {
+    XRGUsageIndex *claudeIndex, *codexIndex;
+    NSString *codexStatePath, *herdrUsagePath;
+    ino_t herdrUsageInode;
+    NSDictionary<NSString *, NSNumber *> *codexThreadCounts;
+    UInt64 codexLiveCount, codexBirthCount, cachedLiveClaude, cachedLiveLegacyCodex, liveClaude, liveLegacyCodex;
+    NSTimeInterval lastCodexSnapshot;
+    dispatch_queue_t journalQueue;
+    FSEventStreamRef journalStream;
+    BOOL journalScanPending, claudeJournalReady, codexJournalReady, geminiJournalReady;
+    NSTimeInterval lastJournalScan, lastSampleMoment;
+    NSUInteger rateBaselines;
+    NSMutableArray<NSArray<NSNumber *> *> *rateSamples;
+}
 
 @synthesize totalClaudeTokens = _totalClaudeTokens;
 @synthesize totalCodexTokens = _totalCodexTokens;
@@ -263,7 +463,6 @@ static const double kGeminiDefaultOutputPrice = 0.40;
         ollamaAvailableModels = @[];
         _ollamaRunningModels = @[];
         lastOllamaScanTime = nil;
-        cachedOllamaTokens = 0;
 
         // Initialize paths
         NSString *homeDir = NSHomeDirectory();
@@ -275,7 +474,13 @@ static const double kGeminiDefaultOutputPrice = 0.40;
         hermesDbPath = [homeDir stringByAppendingPathComponent:@".hermes/state.db"];
 
         // Initialize caches for performance
-        jsonlFileModTimes = [[NSMutableDictionary alloc] init];
+        claudeIndex = [XRGUsageIndex new];
+        codexIndex = [XRGUsageIndex new];
+        rateSamples = [NSMutableArray array];
+        journalQueue = dispatch_queue_create("com.xrg.token-transcripts", DISPATCH_QUEUE_SERIAL);
+        codexStatePath = [self findCodexState];
+        herdrUsagePath = [[NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES) firstObject]
+            stringByAppendingPathComponent:@"herdr-control/local-model-usage.sqlite3"];
         geminiFileModTimes = [[NSMutableDictionary alloc] init];
         cachedJSONLTokens = 0;
         cachedCodexTokens = 0;
@@ -299,8 +504,6 @@ static const double kGeminiDefaultOutputPrice = 0.40;
         hermesModelTokens = [[NSMutableDictionary alloc] init];
         hermesTopModel = nil;
 
-        lastJSONLScanTime = nil;
-        lastCodexScanTime = nil;
         lastGeminiScanTime = nil;
 
         // Create background queue for non-blocking file operations
@@ -316,11 +519,9 @@ static const double kGeminiDefaultOutputPrice = 0.40;
         // Trigger immediate background cache build for all providers.
         // self-> is explicit: this one-shot startup block accesses an ivar and
         // the miner outlives the block, so the retain is intended, not a cycle.
+        [self startJournalTracking];
+        [self scheduleJournalScan];
         dispatch_async(jsonlParsingQueue, ^{
-            if (self->activeStrategy == XRGAIDataStrategyJSONL) {
-                [self updateJSONLCacheInBackground];
-            }
-            [self updateCodexCacheInBackground];
             [self updateGeminiCacheInBackground];
             [self updateOllamaStatusInBackground];
         });
@@ -364,6 +565,9 @@ static const double kGeminiDefaultOutputPrice = 0.40;
 }
 
 - (void)reset {
+    rateBaselines = 0;
+    lastSampleMoment = 0;
+    [rateSamples removeAllObjects];
     [claudeCodeTokens reset];
     [codexTokens reset];
     [geminiTokens reset];
@@ -419,7 +623,6 @@ static const double kGeminiDefaultOutputPrice = 0.40;
     // Reset Ollama state
     _ollamaAvailable = NO;
     _ollamaRunningModels = @[];
-    cachedOllamaTokens = 0;
 }
 
 - (void)detectBestStrategy {
@@ -498,28 +701,56 @@ static const double kGeminiDefaultOutputPrice = 0.40;
     }
 
     // === Fetch Codex CLI tokens ===
-    [self fetchFromCodexCLI];
+    BOOL codexReady = [self fetchFromCodexCLI];
 
     // === Fetch Gemini CLI tokens ===
-    [self fetchFromGeminiCLI];
+    BOOL geminiReady = [self fetchFromGeminiCLI];
 
     // === Fetch Ollama local inference status ===
-    [self fetchFromOllamaAPI];
+    BOOL ollamaReady = [self fetchFromOllamaAPI];
 
     // === Fetch Hermes agent tokens (SQLite ~/.hermes/state.db) ===
-    [self fetchFromHermesDatabase];
+    BOOL hermesReady = [self fetchFromHermesDatabase];
 
-    // Calculate rates (delta from last update) - CRITICAL: Calculate BEFORE updating lastCount
-    currentClaudeRate = (UInt32)(_totalClaudeTokens - lastClaudeCount);
-    currentCodexRate = (UInt32)(_totalCodexTokens - lastCodexCount);
-    currentGeminiRate = (UInt32)(_totalGeminiTokens - lastGeminiCount);
-    currentOllamaRate = (UInt32)(_totalOllamaTokens - lastOllamaCount);
-    currentHermesRate = (UInt32)(_totalHermesTokens - lastHermesCount);
+    // Native clients publish bursts after a model response. Graph the measured
+    // tokens in the trailing ten seconds rather than model residency or context size.
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    NSTimeInterval elapsed = now - lastSampleMoment;
+    NSTimeInterval refresh = [[NSUserDefaults standardUserDefaults] doubleForKey:XRG_graphRefresh];
+    NSTimeInterval maximumGap = MAX(10.0, MIN(60.0, refresh) * 1.5 + 1.0);
+    BOOL contiguous = lastSampleMoment > 0 && elapsed > 0 && elapsed <= maximumGap;
+    NSTimeInterval rateWindow = contiguous ? MAX(10.0, elapsed) : 10.0;
+    UInt64 codexCounter = codexStatePath ? codexLiveCount : liveLegacyCodex;
+    UInt64 claudeCounter = activeStrategy == XRGAIDataStrategyJSONL ? liveClaude : _totalClaudeTokens;
+    UInt64 counters[] = {claudeCounter, codexCounter, _totalGeminiTokens, _totalOllamaTokens, _totalHermesTokens};
+    UInt64 previous[] = {lastClaudeCount, lastCodexCount, lastGeminiCount, lastOllamaCount, lastHermesCount};
+    BOOL ready[] = {success, codexReady, geminiReady, ollamaReady, hermesReady};
+    UInt64 delta[5] = {};
+    BOOL received = NO;
+    for (NSUInteger i = 0; i < 5; ++i) {
+        NSUInteger mask = 1u << i;
+        if (contiguous && ready[i] && (rateBaselines & mask) && counters[i] > previous[i]) {
+            delta[i] = counters[i] - previous[i];
+            received = YES;
+        }
+        if (ready[i]) rateBaselines |= mask;
+        else rateBaselines &= ~mask;
+    }
+    if (received) [rateSamples addObject:@[@(now), @(delta[0]), @(delta[1]), @(delta[2]), @(delta[3]), @(delta[4])]];
+    while (rateSamples.count && now - rateSamples.firstObject.firstObject.doubleValue >= rateWindow)
+        [rateSamples removeObjectAtIndex:0];
+    UInt64 window[5] = {};
+    for (NSArray<NSNumber *> *sample in rateSamples)
+        for (NSUInteger i = 0; i < 5; ++i) window[i] += sample[i+1].unsignedLongLongValue;
+    double *rates[] = {&currentClaudeRate, &currentCodexRate, &currentGeminiRate, &currentOllamaRate, &currentHermesRate};
+    for (NSUInteger i = 0; i < 5; ++i)
+        *rates[i] = window[i]/rateWindow;
+    lastSampleMoment = now;
 
     // Record events for budget tracking
-    if (currentGeminiRate > 0) {
-        UInt64 inputDelta = geminiInputTokens - lastGeminiInputCount;
-        UInt64 outputDelta = geminiOutputTokens - lastGeminiOutputCount;
+    if (delta[2] > 0) {
+        UInt64 inputDelta = geminiInputTokens >= lastGeminiInputCount ? geminiInputTokens - lastGeminiInputCount : 0;
+        UInt64 outputDelta = geminiOutputTokens >= lastGeminiOutputCount ? geminiOutputTokens - lastGeminiOutputCount : 0;
         [[XRGAITokensObserver shared] recordEventWithPromptTokens:(NSUInteger)inputDelta
                                                  completionTokens:(NSUInteger)outputDelta
                                                             model:@"Gemini"
@@ -527,8 +758,8 @@ static const double kGeminiDefaultOutputPrice = 0.40;
     }
 
     // Update last counts
-    lastClaudeCount = _totalClaudeTokens;
-    lastCodexCount = _totalCodexTokens;
+    lastClaudeCount = claudeCounter;
+    lastCodexCount = codexCounter;
     lastGeminiCount = _totalGeminiTokens;
     lastGeminiInputCount = geminiInputTokens;
     lastGeminiOutputCount = geminiOutputTokens;
@@ -546,7 +777,7 @@ static const double kGeminiDefaultOutputPrice = 0.40;
     [self calculateCosts];
 
     // Calculate cost rate ($/second) - CRITICAL: Calculate BEFORE updating lastTotalCost
-    currentCostRate = _totalCostUSD - lastTotalCost;
+    currentCostRate = received && contiguous && lastTotalCost > 0 ? MAX(0.0, _totalCostUSD - lastTotalCost) / elapsed : 0;
     lastTotalCost = _totalCostUSD;
 
     // Store cost rate in data set (scaled by 1000 for visibility in graph)
@@ -595,97 +826,102 @@ static const double kGeminiDefaultOutputPrice = 0.40;
     return YES;
 }
 
-#pragma mark - Hermes Agent (SQLite ~/.hermes/state.db)
+#pragma mark - Hermes agent
 
-// Read Hermes token/model/cost stats from its SQLite state DB.
-//
-// The Hermes `sessions` table records, per session: the model used, the
-// input/output token split, and a cost Hermes computes itself
-// (actual_cost_usd, falling back to estimated_cost_usd). We aggregate across
-// all sessions and build a per-model breakdown so the models we run in Hermes
-// (e.g. MiniMax-M3) are visible in XRG. Opened read-only + immutable so XRG
-// never blocks or interferes with a live Hermes holding the DB open (WAL mode).
+// SQLITE_OPEN_READONLY sees committed WAL frames. immutable=1 would silently
+// read the last checkpoint while a running Hermes appends new usage to its WAL.
+- (NSDictionary *)hermesUsageAtPath:(NSString *)path {
+    sqlite3 *db = NULL;
+    if (sqlite3_open_v2(path.fileSystemRepresentation, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
+        if (db) sqlite3_close(db);
+        return nil;
+    }
+    const char *sql =
+        "SELECT model, SUM(COALESCE(input_tokens,0)), SUM(COALESCE(output_tokens,0)), "
+        "SUM(COALESCE(actual_cost_usd,estimated_cost_usd,0)) "
+        "FROM sessions WHERE model IS NOT NULL AND model != '' GROUP BY model";
+    sqlite3_stmt *stmt = NULL;
+    int status = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+    NSMutableDictionary *models = [NSMutableDictionary dictionary];
+    UInt64 total = 0;
+    if (status == SQLITE_OK) {
+        while ((status = sqlite3_step(stmt)) == SQLITE_ROW) {
+            const unsigned char *name = sqlite3_column_text(stmt, 0);
+            NSString *model = name ? [NSString stringWithUTF8String:(const char *)name] : nil;
+            if (!model) continue;
+            UInt64 input = (UInt64)MAX(0, sqlite3_column_int64(stmt, 1));
+            UInt64 output = (UInt64)MAX(0, sqlite3_column_int64(stmt, 2));
+            models[model] = @{@"input": @(input), @"output": @(output),
+                              @"cost": @(sqlite3_column_double(stmt, 3))};
+            total += input + output;
+        }
+    }
+    sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    if (status != SQLITE_DONE) return nil;
+    return @{@"models": models, @"total": @(total)};
+}
+
 - (BOOL)fetchFromHermesDatabase {
     NSFileManager *fm = [NSFileManager defaultManager];
-    if (![fm fileExistsAtPath:hermesDbPath]) {
-        return NO;
+    NSString *profiles = [[hermesDbPath stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"profiles"];
+    NSMutableOrderedSet *paths = [NSMutableOrderedSet orderedSetWithObject:hermesDbPath.stringByResolvingSymlinksInPath];
+    for (NSString *profile in [fm contentsOfDirectoryAtPath:profiles error:nil]) {
+        if ([profile hasPrefix:@"."]) continue;
+        NSString *path = [[profiles stringByAppendingPathComponent:profile] stringByAppendingPathComponent:@"state.db"];
+        [paths addObject:path.stringByResolvingSymlinksInPath];
     }
 
-    NSString *uri = [NSString stringWithFormat:@"file:%@?immutable=1&mode=ro", hermesDbPath];
-    sqlite3 *db = NULL;
-    int rc = sqlite3_open_v2([uri UTF8String], &db,
-                             SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, NULL);
-    if (rc != SQLITE_OK) {
-#ifdef XRG_DEBUG
-        NSLog(@"[XRGAITokenMiner] Failed to open Hermes DB: %s", db ? sqlite3_errmsg(db) : "(null)");
-#endif
-        if (db) sqlite3_close(db);
-        return NO;
+    NSMutableDictionary *snapshots = [NSMutableDictionary dictionary];
+    UInt64 reportedDelta = 0;
+    BOOL readAny = NO;
+    for (NSString *path in paths) {
+        BOOL directory = NO;
+        if (![fm fileExistsAtPath:path isDirectory:&directory] || directory) continue;
+        NSDictionary *previous = hermesProfileSnapshots[path];
+        NSDictionary *current = [self hermesUsageAtPath:path];
+        if (current) {
+            readAny = YES;
+            UInt64 total = [current[@"total"] unsignedLongLongValue];
+            UInt64 before = [previous[@"total"] unsignedLongLongValue];
+            // Adding a profile or replacing its counters establishes a baseline.
+            if (previous && total >= before) reportedDelta += total - before;
+        }
+        // Keep coherent totals if a writer temporarily holds a store lock.
+        if (current || previous) snapshots[path] = current ?: previous;
     }
+    if (!readAny) return NO;
 
-    const char *sql =
-        "SELECT model, "
-        "       SUM(COALESCE(input_tokens,0)), "
-        "       SUM(COALESCE(output_tokens,0)), "
-        "       SUM(COALESCE(actual_cost_usd, estimated_cost_usd, 0)) "
-        "FROM sessions "
-        "WHERE model IS NOT NULL AND model != '' "
-        "GROUP BY model";
-
-    sqlite3_stmt *stmt = NULL;
-    rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
-    if (rc != SQLITE_OK) {
-#ifdef XRG_DEBUG
-        NSLog(@"[XRGAITokenMiner] Failed to prepare Hermes statement: %s", sqlite3_errmsg(db));
-#endif
-        sqlite3_close(db);
-        return NO;
-    }
-
-    UInt64 totalInput = 0, totalOutput = 0;
-    double totalCost = 0.0;
-    UInt64 mostUsedTokens = 0;
+    UInt64 totalInput = 0, totalOutput = 0, topTokens = 0;
+    double totalCost = 0;
     NSString *topModel = nil;
-    NSMutableDictionary *models = [[NSMutableDictionary alloc] init];
-
-    while (sqlite3_step(stmt) == SQLITE_ROW) {
-        const unsigned char *modelText = sqlite3_column_text(stmt, 0);
-        UInt64 input = (UInt64)sqlite3_column_int64(stmt, 1);
-        UInt64 output = (UInt64)sqlite3_column_int64(stmt, 2);
-        double cost = sqlite3_column_double(stmt, 3);
-
-        totalInput += input;
-        totalOutput += output;
-        totalCost += cost;
-
-        if (modelText) {
-            NSString *model = [NSString stringWithUTF8String:(const char *)modelText];
-            if (model) {
-                models[model] = @{@"input": @(input), @"output": @(output)};
-                UInt64 modelTotal = input + output;
-                if (modelTotal > mostUsedTokens) {
-                    mostUsedTokens = modelTotal;
-                    topModel = model;
-                }
+    NSMutableDictionary *models = [NSMutableDictionary dictionary];
+    for (NSDictionary *snapshot in snapshots.allValues) {
+        NSDictionary *perModel = snapshot[@"models"];
+        for (NSString *name in perModel) {
+            NSDictionary *row = perModel[name];
+            UInt64 input = [row[@"input"] unsignedLongLongValue];
+            UInt64 output = [row[@"output"] unsignedLongLongValue];
+            totalInput += input;
+            totalOutput += output;
+            totalCost += [row[@"cost"] doubleValue];
+            input += [models[name][@"input"] unsignedLongLongValue];
+            output += [models[name][@"output"] unsignedLongLongValue];
+            models[name] = @{@"input": @(input), @"output": @(output)};
+            if (input + output > topTokens) {
+                topTokens = input + output;
+                topModel = name;
             }
         }
     }
-
-    sqlite3_finalize(stmt);
-    sqlite3_close(db);
-
+    hermesProfileSnapshots = snapshots;
     hermesInputTokens = totalInput;
     hermesOutputTokens = totalOutput;
     _totalHermesTokens = totalInput + totalOutput;
+    lastHermesCount = _totalHermesTokens - reportedDelta;
     hermesCostUSD = totalCost;
     hermesModelTokens = models;
     hermesTopModel = topModel;
-
-#ifdef XRG_DEBUG
-    NSLog(@"[XRGAITokenMiner] Hermes: tokens=%llu, topModel=%@, cost=$%.4f",
-          _totalHermesTokens, topModel, totalCost);
-#endif
-
     return YES;
 }
 
@@ -783,389 +1019,232 @@ static const double kGeminiDefaultOutputPrice = 0.40;
 
 #pragma mark - Strategy 1: JSONL Transcripts (Universal)
 
-- (BOOL)fetchFromJSONLTranscripts {
-    // CRITICAL: Return immediately with cached value (non-blocking!)
-    // File operations happen asynchronously on background queue
-
-    // Thread-safe read of cached values (including input/output AND per-model costs)
-    dispatch_semaphore_wait(cacheSemaphore, DISPATCH_TIME_FOREVER);
-    _totalClaudeTokens = cachedJSONLTokens;
-    claudeInputTokens = cachedClaudeInputTokens;
-    claudeOutputTokens = cachedClaudeOutputTokens;
-    // Use per-model calculated cost (not estimated from defaults)
-    double perModelCost = cachedClaudeCost;
-    dispatch_semaphore_signal(cacheSemaphore);
-
-    // Store the per-model cost for use in claudeCostUSD
-    claudeModelCosts[@"_total"] = @(perModelCost);
-
-    // Check if we should trigger background update
-    NSDate *now = [NSDate date];
-    BOOL shouldUpdate = NO;
-
-    dispatch_semaphore_wait(cacheSemaphore, DISPATCH_TIME_FOREVER);
-
-    // Trigger update if:
-    // 1. First time (no last scan time)
-    // 2. Been more than 30 seconds since last scan
-    // NOTE: With 26K+ JSONL files, scanning more frequently causes 100% CPU!
-    // The 1-second throttle was too aggressive for large file counts.
-    if (!lastJSONLScanTime || [now timeIntervalSinceDate:lastJSONLScanTime] > 30.0) {
-        shouldUpdate = YES;
-        lastJSONLScanTime = now; // Prevent multiple simultaneous updates
-    }
-    dispatch_semaphore_signal(cacheSemaphore);
-
-    // Dispatch background update (non-blocking)
-    if (shouldUpdate) {
-        dispatch_async(jsonlParsingQueue, ^{
-            [self updateJSONLCacheInBackground];
-        });
-    }
-
-    return YES; // Always succeeds (returns cached value immediately)
+- (BOOL)isPersonalTranscript:(NSString *)path under:(NSString *)root {
+    if (![path hasPrefix:[root stringByAppendingString:@"/"]] ||
+        ![path.pathExtension isEqual:@"jsonl"] || [path.lowercaseString containsString:@"cfgi"]) return NO;
+    if ([root isEqual:codexSessionsPath]) return [path.lastPathComponent hasPrefix:@"rollout-"];
+    NSArray *parts = [[path substringFromIndex:root.length + 1] pathComponents];
+    return parts.count == 2 || (parts.count >= 4 && [parts[2] isEqual:@"subagents"]);
 }
 
-// Background thread method - does all the heavy file I/O
-- (void)updateJSONLCacheInBackground {
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSError *error = nil;
-
-    // Get all project directories in ~/.claude/projects/
-    NSArray *projects = [fm contentsOfDirectoryAtPath:jsonlProjectsPath error:&error];
-    if (error || !projects) {
-#ifdef XRG_DEBUG
-        NSLog(@"[XRGAITokenMiner] Cannot access JSONL projects path: %@", jsonlProjectsPath);
-#endif
-        return;
-    }
-
-    // Thread-safe read of current cache
-    dispatch_semaphore_wait(cacheSemaphore, DISPATCH_TIME_FOREVER);
-    UInt64 totalTokens = cachedJSONLTokens;
-    UInt64 totalInputTokens = cachedClaudeInputTokens;
-    UInt64 totalOutputTokens = cachedClaudeOutputTokens;
-    double totalCost = cachedClaudeCost;
-    NSMutableDictionary *modTimes = [jsonlFileModTimes mutableCopy]; // Work on copy
-    dispatch_semaphore_signal(cacheSemaphore);
-
-    BOOL anyChanges = NO;
-
-    // Scan all project directories (on background thread - won't block UI)
-    for (NSString *projectName in projects) {
-        NSString *projectPath = [jsonlProjectsPath stringByAppendingPathComponent:projectName];
-
-        BOOL isDir = NO;
-        if (![fm fileExistsAtPath:projectPath isDirectory:&isDir] || !isDir) {
-            continue;
-        }
-
-        NSArray *files = [fm contentsOfDirectoryAtPath:projectPath error:nil];
-        if (!files) continue;
-
-        for (NSString *filename in files) {
-            if ([filename hasSuffix:@".jsonl"]) {
-                NSString *filePath = [projectPath stringByAppendingPathComponent:filename];
-
-                NSDictionary *attrs = [fm attributesOfItemAtPath:filePath error:nil];
-                if (!attrs) continue;
-
-                NSDate *modTime = attrs[NSFileModificationDate];
-                NSDate *cachedModTime = modTimes[filePath];
-
-                // Skip unchanged files
-                if (cachedModTime && [modTime isEqualToDate:cachedModTime]) {
-                    continue;
-                }
-
-                // File is new or modified - parse it
-                anyChanges = YES;
-
-                // Subtract old values if file was previously cached
-                NSNumber *oldFileTokens = modTimes[[filePath stringByAppendingString:@"_tokens"]];
-                NSNumber *oldInputTokens = modTimes[[filePath stringByAppendingString:@"_input"]];
-                NSNumber *oldOutputTokens = modTimes[[filePath stringByAppendingString:@"_output"]];
-                NSNumber *oldFileCost = modTimes[[filePath stringByAppendingString:@"_cost"]];
-                if (oldFileTokens) {
-                    totalTokens -= [oldFileTokens unsignedLongLongValue];
-                }
-                if (oldInputTokens) {
-                    totalInputTokens -= [oldInputTokens unsignedLongLongValue];
-                }
-                if (oldOutputTokens) {
-                    totalOutputTokens -= [oldOutputTokens unsignedLongLongValue];
-                }
-                if (oldFileCost) {
-                    totalCost -= [oldFileCost doubleValue];
-                }
-
-                // Parse this file with input/output tracking AND per-model costs
-                UInt64 fileInputTokens = 0;
-                UInt64 fileOutputTokens = 0;
-                double fileCostIn = 0.0;
-                double fileCostOut = 0.0;
-                UInt64 fileTokens = [self parseJSONLFile:filePath
-                                             inputTokens:&fileInputTokens
-                                            outputTokens:&fileOutputTokens
-                                             modelCostIn:&fileCostIn
-                                            modelCostOut:&fileCostOut];
-
-                double fileCost = fileCostIn + fileCostOut;
-                totalTokens += fileTokens;
-                totalInputTokens += fileInputTokens;
-                totalOutputTokens += fileOutputTokens;
-                totalCost += fileCost;
-
-                // Update local copy of cache
-                modTimes[filePath] = modTime;
-                modTimes[[filePath stringByAppendingString:@"_tokens"]] = @(fileTokens);
-                modTimes[[filePath stringByAppendingString:@"_input"]] = @(fileInputTokens);
-                modTimes[[filePath stringByAppendingString:@"_output"]] = @(fileOutputTokens);
-                modTimes[[filePath stringByAppendingString:@"_cost"]] = @(fileCost);
-            }
-        }
-    }
-
-    // Thread-safe update of cache (only if changes detected)
-    if (anyChanges) {
-        dispatch_semaphore_wait(cacheSemaphore, DISPATCH_TIME_FOREVER);
-        cachedJSONLTokens = totalTokens;
-        cachedClaudeInputTokens = totalInputTokens;
-        cachedClaudeOutputTokens = totalOutputTokens;
-        cachedClaudeCost = totalCost;
-        jsonlFileModTimes = modTimes; // Replace with updated copy
-        dispatch_semaphore_signal(cacheSemaphore);
-
-#ifdef XRG_DEBUG
-        NSLog(@"[XRGAITokenMiner] JSONL cache updated: total=%llu input=%llu output=%llu cost=$%.4f",
-              totalTokens, totalInputTokens, totalOutputTokens, totalCost);
-#endif
-    }
-}
-
-// Helper method to parse a single JSONL file using streaming (memory efficient)
-// Returns total tokens, optionally outputs input/output breakdown and per-model costs
-- (UInt64)parseJSONLFile:(NSString *)filePath
-             inputTokens:(UInt64 *)outInputTokens
-            outputTokens:(UInt64 *)outOutputTokens
-             modelCostIn:(double *)outModelCostIn
-            modelCostOut:(double *)outModelCostOut {
-    FILE *file = fopen([filePath UTF8String], "r");
-    if (!file) {
-        if (outInputTokens) *outInputTokens = 0;
-        if (outOutputTokens) *outOutputTokens = 0;
-        if (outModelCostIn) *outModelCostIn = 0.0;
-        if (outModelCostOut) *outModelCostOut = 0.0;
-        return 0;
-    }
-
-    UInt64 fileTokens = 0;
-    UInt64 fileInputTokens = 0;
-    UInt64 fileOutputTokens = 0;
-    double fileCostIn = 0.0;
-    double fileCostOut = 0.0;
-    char *line = NULL;
-    size_t linecap = 0;
-    ssize_t linelen;
-
-    // Read file line-by-line to minimize memory usage
-    // This avoids loading 443MB+ of JSONL files into memory at once
-    while ((linelen = getline(&line, &linecap, file)) > 0) {
-        if (linelen <= 1) continue;  // Skip empty lines
-
+- (void)readTranscriptTree:(NSString *)root index:(XRGUsageIndex *)index claude:(BOOL)claude {
+    NSURL *base = [NSURL fileURLWithPath:root isDirectory:YES];
+    NSDirectoryEnumerator *entries = [[NSFileManager defaultManager] enumeratorAtURL:base
+        includingPropertiesForKeys:@[NSURLIsDirectoryKey] options:NSDirectoryEnumerationSkipsHiddenFiles errorHandler:nil];
+    for (NSURL *url in entries) {
         @autoreleasepool {
-            NSData *jsonData = [NSData dataWithBytesNoCopy:line length:linelen freeWhenDone:NO];
-            NSError *parseError = nil;
-            NSDictionary *data = [NSJSONSerialization JSONObjectWithData:jsonData
-                                                                options:0
-                                                                  error:&parseError];
-
-            // Extract token usage from message.usage
-            if (!data || [data isKindOfClass:[NSNull class]]) continue;
-            NSDictionary *message = data[@"message"];
-            if (!message || [message isKindOfClass:[NSNull class]]) continue;
-
-            // Extract model name for accurate pricing
-            NSString *modelName = message[@"model"];
-
-            NSDictionary *usage = message[@"usage"];
-            if (usage && ![usage isKindOfClass:[NSNull class]]) {
-                // Calculate prompt and completion tokens
-                UInt64 promptTokens = [usage[@"input_tokens"] unsignedLongLongValue] +
-                                     [usage[@"cache_creation_input_tokens"] unsignedLongLongValue] +
-                                     [usage[@"cache_read_input_tokens"] unsignedLongLongValue];
-                UInt64 completionTokens = [usage[@"output_tokens"] unsignedLongLongValue];
-
-                fileInputTokens += promptTokens;
-                fileOutputTokens += completionTokens;
-                fileTokens += promptTokens + completionTokens;
-
-                // Calculate cost using actual model pricing
-                XRGModelPricing pricing = getClaudeModelPricing(modelName);
-                fileCostIn += (promptTokens / 1000000.0) * pricing.inputPrice;
-                fileCostOut += (completionTokens / 1000000.0) * pricing.outputPrice;
+            NSString *path = url.path;
+            if ([path.lowercaseString containsString:@"cfgi"]) { [entries skipDescendants]; continue; }
+            if ([self isPersonalTranscript:path under:root]) {
+                [index readPath:path claude:claude];
+            } else if (claude) {
+                // Skip attachments, tool results, and snapshots. Agent transcripts
+                // can also live below subagents/workflows/<id>/.
+                NSArray *parts = [[path substringFromIndex:root.length + 1] pathComponents];
+                if (parts.count == 3 && ![parts[2] isEqual:@"subagents"]) [entries skipDescendants];
             }
         }
     }
-
-    free(line);
-    fclose(file);
-
-    if (outInputTokens) *outInputTokens = fileInputTokens;
-    if (outOutputTokens) *outOutputTokens = fileOutputTokens;
-    if (outModelCostIn) *outModelCostIn = fileCostIn;
-    if (outModelCostOut) *outModelCostOut = fileCostOut;
-
-    return fileTokens;
 }
 
-// Wrapper for backward compatibility
-- (UInt64)parseJSONLFile:(NSString *)filePath
-             inputTokens:(UInt64 *)outInputTokens
-            outputTokens:(UInt64 *)outOutputTokens {
-    return [self parseJSONLFile:filePath
-                    inputTokens:outInputTokens
-                   outputTokens:outOutputTokens
-                    modelCostIn:NULL
-                   modelCostOut:NULL];
-}
-
-// Legacy method for backward compatibility
-- (UInt64)parseJSONLFile:(NSString *)filePath {
-    return [self parseJSONLFile:filePath inputTokens:NULL outputTokens:NULL];
-}
-
-#pragma mark - Codex CLI Methods
-
-- (BOOL)fetchFromCodexCLI {
-    // CRITICAL: Return immediately with cached value (non-blocking!)
+- (void)publishClaudeIndex {
     dispatch_semaphore_wait(cacheSemaphore, DISPATCH_TIME_FOREVER);
-    _totalCodexTokens = cachedCodexTokens;
+    cachedJSONLTokens = claudeIndex.total;
+    cachedClaudeInputTokens = claudeIndex.input;
+    cachedClaudeOutputTokens = claudeIndex.output;
+    cachedClaudeCost = claudeIndex.cost;
+    cachedLiveClaude = claudeIndex.live;
+    claudeJournalReady = claudeIndex.tracking;
     dispatch_semaphore_signal(cacheSemaphore);
+}
 
-    // Check if we should trigger background update (throttled)
-    NSDate *now = [NSDate date];
-    BOOL shouldUpdate = NO;
-
-    dispatch_semaphore_wait(cacheSemaphore, DISPATCH_TIME_FOREVER);
-    // Throttle to every 30 seconds to avoid excessive file I/O
-    if (!lastCodexScanTime || [now timeIntervalSinceDate:lastCodexScanTime] > 30.0) {
-        shouldUpdate = YES;
-        lastCodexScanTime = now;
-    }
-    dispatch_semaphore_signal(cacheSemaphore);
-
-    // Dispatch background update (non-blocking)
-    if (shouldUpdate) {
-        dispatch_async(jsonlParsingQueue, ^{
-            [self updateCodexCacheInBackground];
-        });
-    }
-
-    return YES;
+- (void)updateJSONLCacheInBackground {
+    [self readTranscriptTree:jsonlProjectsPath index:claudeIndex claude:YES];
+    claudeIndex.tracking = YES;
+    [self publishClaudeIndex];
 }
 
 - (void)updateCodexCacheInBackground {
-    NSFileManager *fm = [NSFileManager defaultManager];
-
-    if (![fm fileExistsAtPath:codexSessionsPath]) {
-        return;
-    }
-
-    UInt64 totalTokens = 0;
-
-    // Traverse YYYY/MM/DD directory structure
-    NSArray *years = [fm contentsOfDirectoryAtPath:codexSessionsPath error:nil];
-    if (!years) return;
-
-    for (NSString *year in years) {
-        NSString *yearPath = [codexSessionsPath stringByAppendingPathComponent:year];
-        BOOL isDir = NO;
-        if (![fm fileExistsAtPath:yearPath isDirectory:&isDir] || !isDir) continue;
-
-        NSArray *months = [fm contentsOfDirectoryAtPath:yearPath error:nil];
-        if (!months) continue;
-
-        for (NSString *month in months) {
-            NSString *monthPath = [yearPath stringByAppendingPathComponent:month];
-            if (![fm fileExistsAtPath:monthPath isDirectory:&isDir] || !isDir) continue;
-
-            NSArray *days = [fm contentsOfDirectoryAtPath:monthPath error:nil];
-            if (!days) continue;
-
-            for (NSString *day in days) {
-                NSString *dayPath = [monthPath stringByAppendingPathComponent:day];
-                if (![fm fileExistsAtPath:dayPath isDirectory:&isDir] || !isDir) continue;
-
-                NSArray *files = [fm contentsOfDirectoryAtPath:dayPath error:nil];
-                if (!files) continue;
-
-                for (NSString *filename in files) {
-                    if ([filename hasPrefix:@"rollout-"] && [filename hasSuffix:@".jsonl"]) {
-                        NSString *filePath = [dayPath stringByAppendingPathComponent:filename];
-                        totalTokens += [self parseCodexJSONLFile:filePath];
-                    }
-                }
-            }
-        }
-    }
-
-    // Thread-safe update of cache
+    [self readTranscriptTree:codexSessionsPath index:codexIndex claude:NO];
     dispatch_semaphore_wait(cacheSemaphore, DISPATCH_TIME_FOREVER);
-    cachedCodexTokens = totalTokens;
+    codexIndex.tracking = YES;
+    cachedLiveLegacyCodex = codexIndex.live;
+    cachedCodexTokens = codexIndex.total;
+    codexJournalReady = YES;
     dispatch_semaphore_signal(cacheSemaphore);
-
-#ifdef XRG_DEBUG
-    if (totalTokens > 0) {
-        NSLog(@"[XRGAITokenMiner] Codex cache updated: tokens=%llu", totalTokens);
-    }
-#endif
 }
 
-// Memory-efficient streaming parser for Codex JSONL files
-- (UInt64)parseCodexJSONLFile:(NSString *)filePath {
-    FILE *file = fopen([filePath UTF8String], "r");
-    if (!file) return 0;
-
-    UInt64 lastTotal = 0;
-    char *line = NULL;
-    size_t linecap = 0;
-    ssize_t linelen;
-
-    while ((linelen = getline(&line, &linecap, file)) > 0) {
-        if (linelen <= 1) continue;
-
-        @autoreleasepool {
-            NSData *jsonData = [NSData dataWithBytesNoCopy:line length:linelen freeWhenDone:NO];
-            NSDictionary *data = [NSJSONSerialization JSONObjectWithData:jsonData options:0 error:nil];
-            if (!data) continue;
-
-            if (![data[@"type"] isEqualToString:@"event_msg"]) continue;
-
-            NSDictionary *payload = data[@"payload"];
-            if (!payload || [payload isKindOfClass:[NSNull class]]) continue;
-            if (![payload[@"type"] isEqualToString:@"token_count"]) continue;
-
-            NSDictionary *info = payload[@"info"];
-            if (!info || [info isKindOfClass:[NSNull class]]) continue;
-
-            NSDictionary *totalUsage = info[@"total_token_usage"];
-            if (!totalUsage || [totalUsage isKindOfClass:[NSNull class]]) continue;
-
-            if (totalUsage[@"total_tokens"]) {
-                lastTotal = [totalUsage[@"total_tokens"] unsignedLongLongValue];
-            } else {
-                UInt64 input = [totalUsage[@"input_tokens"] unsignedLongLongValue];
-                UInt64 output = [totalUsage[@"output_tokens"] unsignedLongLongValue];
-                lastTotal = input + output;
+- (void)startJournalTracking {
+    __weak XRGAITokenMiner *weakSelf = self;
+    XRGJournalEvents changed = ^(NSArray<NSString *> *paths, BOOL rescan) {
+        XRGAITokenMiner *miner = weakSelf;
+        if (!miner) return;
+        if (rescan) {
+            [miner updateJSONLCacheInBackground];
+            if (!miner->codexStatePath) [miner updateCodexCacheInBackground];
+            return;
+        }
+        BOOL claudeChanged = NO, codexChanged = NO;
+        for (NSString *path in [NSSet setWithArray:paths]) {
+            if ([miner isPersonalTranscript:path under:miner->jsonlProjectsPath]) {
+                [miner->claudeIndex readPath:path claude:YES];
+                claudeChanged = YES;
+            } else if (!miner->codexStatePath && [miner isPersonalTranscript:path under:miner->codexSessionsPath]) {
+                [miner->codexIndex readPath:path claude:NO];
+                codexChanged = YES;
             }
         }
+        if (claudeChanged) [miner publishClaudeIndex];
+        if (codexChanged) {
+            dispatch_semaphore_wait(miner->cacheSemaphore, DISPATCH_TIME_FOREVER);
+            miner->cachedCodexTokens = miner->codexIndex.total;
+            miner->cachedLiveLegacyCodex = miner->codexIndex.live;
+            dispatch_semaphore_signal(miner->cacheSemaphore);
+        }
+    };
+    FSEventStreamContext context = {0, (__bridge void *)changed, CFRetain, CFRelease, NULL};
+    NSArray *roots = codexStatePath ? @[jsonlProjectsPath] : @[jsonlProjectsPath, codexSessionsPath];
+    journalStream = FSEventStreamCreate(NULL, XRGJournalChanged, &context, (__bridge CFArrayRef)roots,
+                                        kFSEventStreamEventIdSinceNow, 0.25,
+                                        kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagFileEvents |
+                                        kFSEventStreamCreateFlagNoDefer | kFSEventStreamCreateFlagWatchRoot);
+    if (journalStream) {
+        FSEventStreamSetDispatchQueue(journalStream, journalQueue);
+        if (!FSEventStreamStart(journalStream)) {
+            FSEventStreamInvalidate(journalStream);
+            FSEventStreamRelease(journalStream);
+            journalStream = NULL;
+        }
     }
+}
 
-    free(line);
-    fclose(file);
+- (void)dealloc {
+    if (journalStream) {
+        FSEventStreamStop(journalStream);
+        FSEventStreamInvalidate(journalStream);
+        FSEventStreamRelease(journalStream);
+    }
+}
 
-    return lastTotal;
+- (void)scheduleJournalScan {
+    // Recover from missed events and platforms without a usable event stream.
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    @synchronized (journalQueue) {
+        if (journalScanPending || (lastJournalScan && now-lastJournalScan < (journalStream ? 60.0 : 2.0))) return;
+        journalScanPending = YES;
+        lastJournalScan = now;
+    }
+    dispatch_async(journalQueue, ^{
+        if ([[NSFileManager defaultManager] fileExistsAtPath:self->jsonlProjectsPath]) [self updateJSONLCacheInBackground];
+        if (!self->codexStatePath) [self updateCodexCacheInBackground];
+        @synchronized (self->journalQueue) { self->journalScanPending = NO; }
+    });
+}
+
+- (BOOL)fetchFromJSONLTranscripts {
+    [self scheduleJournalScan];
+    dispatch_semaphore_wait(cacheSemaphore, DISPATCH_TIME_FOREVER);
+    _totalClaudeTokens = cachedJSONLTokens;
+    liveClaude = cachedLiveClaude;
+    claudeInputTokens = cachedClaudeInputTokens;
+    claudeOutputTokens = cachedClaudeOutputTokens;
+    double cost = cachedClaudeCost;
+    BOOL ready = claudeJournalReady;
+    dispatch_semaphore_signal(cacheSemaphore);
+    claudeModelCosts[@"_total"] = @(cost);
+    return ready;
+}
+
+- (UInt64)parseJSONLFile:(NSString *)filePath {
+    XRGUsageIndex *index = [XRGUsageIndex new];
+    [index readPath:filePath claude:YES];
+    return index.total;
+}
+
+- (UInt64)parseCodexJSONLFile:(NSString *)filePath {
+    XRGUsageIndex *index = [XRGUsageIndex new];
+    [index readPath:filePath claude:NO];
+    return index.total;
+}
+
+- (NSString *)findCodexState {
+    NSString *home = [codexSessionsPath stringByDeletingLastPathComponent];
+    NSArray *files = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:home error:NULL];
+    for (NSString *name in [files sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+        return [b compare:a options:NSNumericSearch];
+    }]) {
+        if (![name hasPrefix:@"state_"] || ![name.pathExtension isEqual:@"sqlite"]) continue;
+        NSString *path = [home stringByAppendingPathComponent:name];
+        sqlite3 *db = NULL;
+        sqlite3_stmt *stmt = NULL;
+        BOOL compatible = sqlite3_open_v2(path.fileSystemRepresentation, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+            sqlite3_prepare_v2(db, "SELECT id,tokens_used,created_at,rollout_path FROM threads WHERE cwd IS NOT NULL LIMIT 0", -1, &stmt, NULL) == SQLITE_OK;
+        sqlite3_finalize(stmt);
+        sqlite3_close(db);
+        if (compatible) return path;
+    }
+    return nil;
+}
+
+- (BOOL)fetchFromCodexCLI {
+    if (!codexStatePath) {
+        [self scheduleJournalScan];
+        dispatch_semaphore_wait(cacheSemaphore, DISPATCH_TIME_FOREVER);
+        _totalCodexTokens = cachedCodexTokens;
+        liveLegacyCodex = cachedLiveLegacyCodex;
+        BOOL ready = codexJournalReady;
+        dispatch_semaphore_signal(cacheSemaphore);
+        return ready;
+    }
+    sqlite3 *db = NULL;
+    sqlite3_stmt *stmt = NULL;
+    NSMutableDictionary *counts = [NSMutableDictionary dictionary];
+    UInt64 total = 0, increases = 0;
+    NSTimeInterval observed = NSDate.date.timeIntervalSince1970;
+    NSMutableDictionary<NSString *,NSArray *> *births = [NSMutableDictionary dictionary];
+    const char *sql = "SELECT id,tokens_used,created_at,rollout_path FROM threads WHERE instr(lower(cwd),'cfgi')=0";
+    int rc = sqlite3_open_v2(codexStatePath.fileSystemRepresentation, &db, SQLITE_OPEN_READONLY, NULL);
+    if (rc == SQLITE_OK) rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+    if (rc == SQLITE_OK) {
+        while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+            const char *raw = (const char *)sqlite3_column_text(stmt, 0);
+            if (!raw) continue;
+            NSString *key = [NSString stringWithUTF8String:raw];
+            UInt64 value = MAX(0, sqlite3_column_int64(stmt, 1));
+            if (!key) continue;
+            NSNumber *previous = codexThreadCounts[key];
+            if (previous && value > previous.unsignedLongLongValue) increases += value - previous.unsignedLongLongValue;
+            if (!previous && codexThreadCounts && value && sqlite3_column_int64(stmt, 2) >= floor(lastCodexSnapshot)) {
+                const char *rawPath = (const char *)sqlite3_column_text(stmt, 3);
+                NSString *path = rawPath ? [NSString stringWithUTF8String:rawPath] : nil;
+                if (path && [self isPersonalTranscript:path under:codexSessionsPath])
+                    births[key] = @[path, @(value)];
+            }
+            counts[key] = @(value);
+            total += value;
+        }
+    }
+    sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    if (rc != SQLITE_DONE) return NO;
+    if (births.count) dispatch_async(journalQueue, ^{
+        UInt64 confirmed = 0;
+        for (NSString *key in births) {
+            NSArray *data = births[key];
+            confirmed += XRGFirstCodexUsage(data[0], key, [data[1] unsignedLongLongValue]);
+        }
+        @synchronized (self->journalQueue) { self->codexBirthCount += confirmed; }
+    });
+    lastCodexSnapshot = observed;
+    _totalCodexTokens = total;
+    // New or imported threads can already contain inherited history. Deltas
+    // are measured only after observing that thread's own counter baseline.
+    codexThreadCounts = counts;
+    @synchronized (journalQueue) {
+        codexLiveCount += increases + codexBirthCount;
+        codexBirthCount = 0;
+    }
+    return YES;
 }
 
 #pragma mark - Gemini CLI Methods
@@ -1173,6 +1252,7 @@ static const double kGeminiDefaultOutputPrice = 0.40;
 - (BOOL)fetchFromGeminiCLI {
     // CRITICAL: Return immediately with cached value (non-blocking!)
     dispatch_semaphore_wait(cacheSemaphore, DISPATCH_TIME_FOREVER);
+    BOOL ready = geminiJournalReady;
     _totalGeminiTokens = cachedGeminiTokens;
     geminiInputTokens = cachedGeminiInputTokens;
     geminiOutputTokens = cachedGeminiOutputTokens;
@@ -1197,7 +1277,7 @@ static const double kGeminiDefaultOutputPrice = 0.40;
         });
     }
 
-    return YES;
+    return ready;
 }
 
 - (void)updateGeminiCacheInBackground {
@@ -1297,6 +1377,9 @@ static const double kGeminiDefaultOutputPrice = 0.40;
               totalTokens, totalInputTokens, totalOutputTokens, totalGeminiCost);
 #endif
     }
+    dispatch_semaphore_wait(cacheSemaphore, DISPATCH_TIME_FOREVER);
+    geminiJournalReady = YES;
+    dispatch_semaphore_signal(cacheSemaphore);
 }
 
 - (UInt64)parseGeminiSessionFile:(NSString *)filePath inputTokens:(UInt64 *)outInput outputTokens:(UInt64 *)outOutput cost:(double *)outCost {
@@ -1407,27 +1490,27 @@ static const double kGeminiDefaultOutputPrice = 0.40;
 
 #pragma mark - Accessor Methods
 
-- (UInt32)claudeTokenRate {
+- (double)claudeTokenRate {
     return currentClaudeRate;
 }
 
-- (UInt32)codexTokenRate {
+- (double)codexTokenRate {
     return currentCodexRate;
 }
 
-- (UInt32)geminiTokenRate {
+- (double)geminiTokenRate {
     return currentGeminiRate;
 }
 
-- (UInt32)ollamaTokenRate {
+- (double)ollamaTokenRate {
     return currentOllamaRate;
 }
 
-- (UInt32)hermesTokenRate {
+- (double)hermesTokenRate {
     return currentHermesRate;
 }
 
-- (UInt32)totalTokenRate {
+- (double)totalTokenRate {
     return currentClaudeRate + currentCodexRate + currentGeminiRate + currentOllamaRate + currentHermesRate;
 }
 
@@ -1635,11 +1718,28 @@ static const double kGeminiDefaultOutputPrice = 0.40;
 #pragma mark - Ollama Local Inference Methods
 
 - (BOOL)fetchFromOllamaAPI {
-    // CRITICAL: Return immediately with cached value (non-blocking!)
-    dispatch_semaphore_wait(cacheSemaphore, DISPATCH_TIME_FOREVER);
-    _totalOllamaTokens = cachedOllamaTokens;
-    dispatch_semaphore_signal(cacheSemaphore);
-
+    // Ollama's model catalog reports residency, not use. The local launcher
+    // separately counts only its ephemeral requests, which Codex never journals.
+    BOOL counterReady = NO;
+    struct stat st;
+    if (stat(herdrUsagePath.fileSystemRepresentation, &st) != 0) {
+        counterReady = (errno == ENOENT && !herdrUsageInode);
+    } else if (S_ISREG(st.st_mode)) {
+        sqlite3 *db = NULL;
+        sqlite3_stmt *stmt = NULL;
+        const char *sql = "SELECT input_tokens,output_tokens FROM codex_usage WHERE id=1";
+        if (sqlite3_open_v2(herdrUsagePath.fileSystemRepresentation, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+            sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW) {
+            ollamaInputTokens = MAX(0, sqlite3_column_int64(stmt, 0));
+            ollamaOutputTokens = MAX(0, sqlite3_column_int64(stmt, 1));
+            _totalOllamaTokens = ollamaInputTokens + ollamaOutputTokens;
+            if (herdrUsageInode && herdrUsageInode != st.st_ino) lastOllamaCount = _totalOllamaTokens;
+            herdrUsageInode = st.st_ino;
+            counterReady = YES;
+        }
+        sqlite3_finalize(stmt);
+        sqlite3_close(db);
+    }
     // Check if we should trigger background update (throttled)
     NSDate *now = [NSDate date];
     BOOL shouldUpdate = NO;
@@ -1659,7 +1759,7 @@ static const double kGeminiDefaultOutputPrice = 0.40;
         });
     }
 
-    return _ollamaAvailable;
+    return counterReady;
 }
 
 - (void)updateOllamaStatusInBackground {

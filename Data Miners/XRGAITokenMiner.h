@@ -81,11 +81,11 @@ typedef NS_ENUM(NSInteger, XRGAIDataStrategy) {
     double lastTotalCost;
 
     // Current rates (stored to avoid recalculation bug)
-    UInt32 currentClaudeRate;
-    UInt32 currentCodexRate;
-    UInt32 currentGeminiRate;
-    UInt32 currentOllamaRate;
-    UInt32 currentHermesRate;
+    double currentClaudeRate;
+    double currentCodexRate;
+    double currentGeminiRate;
+    double currentOllamaRate;
+    double currentHermesRate;
     double currentCostRate;  // $/second burn rate
 
     // Ollama local inference tracking
@@ -94,7 +94,6 @@ typedef NS_ENUM(NSInteger, XRGAIDataStrategy) {
     NSArray *ollamaAvailableModels;      // Models available in Ollama
     NSArray *ollamaRunningModels;        // Currently loaded/running models
     NSDate *lastOllamaScanTime;          // Last time we checked Ollama API
-    UInt64 cachedOllamaTokens;           // Cached token count
 
     // Multi-strategy data collection
     XRGAIDataStrategy activeStrategy;
@@ -106,7 +105,6 @@ typedef NS_ENUM(NSInteger, XRGAIDataStrategy) {
     NSString *hermesDbPath;             // Hermes agent state DB (~/.hermes/state.db)
 
     // JSONL caching for performance (avoid re-parsing every second)
-    NSMutableDictionary *jsonlFileModTimes;  // Track file modification times
     NSMutableDictionary *geminiFileModTimes; // Track Gemini file mod times
     UInt64 cachedJSONLTokens;                 // Cached total from last parse
     UInt64 cachedCodexTokens;                 // Cached Codex tokens
@@ -129,10 +127,9 @@ typedef NS_ENUM(NSInteger, XRGAIDataStrategy) {
     // Hermes per-model tracking (key: model name -> @{@"input":@(n), @"output":@(n)})
     // Kept separate so Hermes' DB-supplied cost is never re-priced elsewhere.
     NSMutableDictionary *hermesModelTokens;
+    NSMutableDictionary *hermesProfileSnapshots; // Last successful totals for each live profile DB
     NSString *hermesTopModel;                  // Most-used Hermes model (by tokens)
 
-    NSDate *lastJSONLScanTime;                // Last time we scanned for new files
-    NSDate *lastCodexScanTime;                // Last time we scanned Codex files
     NSDate *lastGeminiScanTime;               // Last time we scanned Gemini files
     dispatch_queue_t jsonlParsingQueue;       // Background queue for file I/O
     dispatch_semaphore_t cacheSemaphore;      // Thread-safe cache access
@@ -155,12 +152,12 @@ typedef NS_ENUM(NSInteger, XRGAIDataStrategy) {
 - (void)reset;
 
 // Accessor methods for current rates (tokens per second)
-- (UInt32)claudeTokenRate;
-- (UInt32)codexTokenRate;
-- (UInt32)geminiTokenRate;
-- (UInt32)ollamaTokenRate;
-- (UInt32)hermesTokenRate;
-- (UInt32)totalTokenRate;
+- (double)claudeTokenRate;
+- (double)codexTokenRate;
+- (double)geminiTokenRate;
+- (double)ollamaTokenRate;
+- (double)hermesTokenRate;
+- (double)totalTokenRate;
 
 // Cost intelligence methods
 - (double)costPerHour;              // Current $/hour burn rate

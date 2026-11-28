@@ -32,57 +32,57 @@ XRG displays real-time graphs for:
 
 ## AI Token Monitoring
 
-**New in this fork**: Real-time monitoring of AI token usage and costs across multiple AI providers.
+The macOS AI Tokens graph shows local clients’ reported token usage and estimated costs.
 
 ### Supported Providers
 
 | Provider | Data Source | Type | Auto-Detected |
 |----------|-------------|------|---------------|
-| **Claude Code** | `~/.claude/projects/*/sessionid.jsonl` | Cloud API | ✓ |
-| **OpenAI Codex CLI** | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` | Cloud API | ✓ |
-| **Google Gemini CLI** | `~/.gemini/tmp/<hash>/chats/session-*.json` | Cloud API | ✓ |
-| **Ollama** | REST API (localhost:11434) | Local Inference | ✓ |
-| **Hermes agents** | SQLite (`~/.hermes/state.db`) | Agent orchestrator | ✓ |
+| **Claude Code** | Session and subagent JSONL under `~/.claude/projects/` | Cloud API | ✓ |
+| **OpenAI Codex CLI** | Thread counters in `~/.codex/state_*.sqlite`, or older rollout JSONL | Cloud API | ✓ |
+| **Google Gemini CLI** | JSON and JSONL under `~/.gemini/tmp/<project>/chats/` | Cloud API | ✓ |
+| **Ollama** | Herdr local Codex counters for tokens, loopback REST API for model status | Local inference | ✓ |
+| **Hermes agents** | Default and per-profile SQLite databases under `~/.hermes/` | Agent orchestrator | ✓ |
 
 ### Features
 
 - **5-Provider Support** - Track Claude, Codex, Gemini, Ollama, and Hermes agents in a single stacked graph
 - **Cost Intelligence** - Total cost, $/hour burn rate, and projected daily cost in the right-click menu
-- **Per-Provider Costs** - Accurate pricing (Claude $3/$15, Codex $2.50/$10, Gemini $0.15/$0.60 per MTok)
-- **Ollama Integration** - Detect available models, show running models, track local inference
+- **Per-Provider Costs** - Bundled price estimates for Claude, Codex and Gemini
+- **Ollama Integration** - Show installed and loaded models, and measure Herdr local Codex usage
 - **Hermes Agent Tracking** - Per-model token breakdown and cost read straight from the Hermes state DB
 - **Zero Configuration** - Auto-detects installed AI tools, no setup required
-- **Real-Time Tracking** - Updates within 1-2 seconds during active AI usage
+- **Live token gauge on macOS** - Shows newly reported tokens per second over the last ten seconds, or the elapsed interval at slower refresh settings. Returns to zero when idle.
 - **Per-Provider Breakdown** - Color-coded visualization shows usage by provider (and per-model for Hermes)
-- **Performance Optimized** - Background threading, intelligent caching, 95MB memory footprint
+- **Background Parsing** - Incremental reads of Claude transcripts and read-only queries for Codex and Hermes
 
 ### How It Works
 
-The AI Token monitor automatically detects all installed AI coding tools:
+The macOS monitor reads usage from supported clients for the current user.
 
 1. **Claude Code** (Anthropic) - Cloud API
-   - Source: `~/.claude/projects/*/sessionid.jsonl`
-   - Tracks input/output tokens with accurate cost calculation
-   - Pricing: $3/MTok input, $15/MTok output
+   - Source: session and nested subagent JSONL under `~/.claude/projects/`
+   - Counts input, cache creation, cache reads and output once per reported response
+   - Default cost estimate: $3/MTok input, $15/MTok output
 
 2. **OpenAI Codex CLI** - Cloud API
-   - Source: `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`
-   - Parses `token_count` events from session files
-   - Pricing: $2.50/MTok input, $10/MTok output
+   - Source: `~/.codex/state_*.sqlite`, with rollout JSONL under `~/.codex/sessions/` as a fallback
+   - Measures per-thread token increases and excludes history inherited by a fork from its live rate
+   - Default cost estimate: $2.50/MTok input, $10/MTok output
 
 3. **Google Gemini CLI** - Cloud API
-   - Source: `~/.gemini/tmp/<hash>/chats/session-*.json`
+   - Source: `~/.gemini/tmp/<project>/chats/session-*.json` and `session-*.jsonl`
    - Extracts tokens from message history
-   - Pricing: $0.15/MTok input, $0.60/MTok output
+   - Uses bundled per-model prices when available
 
 4. **Ollama** - Local Inference
-   - Source: REST API at `http://localhost:11434`
-   - Queries `/api/tags` for available models
+   - Token source: `~/Library/Caches/herdr-control/local-model-usage.sqlite3` for Herdr’s ephemeral local Codex sessions
+   - Queries the loopback Ollama endpoint at `localhost:11434/api/tags` for available models
    - Queries `/api/ps` for currently loaded models
    - Zero cost (local inference)
 
 5. **Hermes Agents** - Agent Orchestrator
-   - Source: SQLite database at `~/.hermes/state.db`
+   - Sources: `~/.hermes/state.db` and `~/.hermes/profiles/<profile>/state.db`
    - Aggregates every model the agent ran (e.g. gpt-5.5, MiniMax, qwen, gemma, claude-opus)
    - Shows a per-model token breakdown under the Hermes line, sorted by usage
    - Cost read directly from Hermes (`actual`/`estimated_cost_usd`), never re-priced
@@ -161,3 +161,5 @@ The cooling overview was validated on one M5 Max MacBook Pro. Pad tachometer
 and pad-temperature readings are unavailable; Linux cooling integration and
 sleep/reboot recovery were not tested. See [COOLING.md](COOLING.md) for the
 executed gates and remaining limits.
+
+The macOS AI Token gauge follows local client reports. Some clients publish totals only when a response finishes. Direct Ollama calls outside the instrumented Herdr launcher have no token counter here.
