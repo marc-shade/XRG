@@ -68,8 +68,10 @@ int main(void) {
         setPreferences(YES);
         XRGGraphWindow *window = [[XRGGraphWindow alloc] initWithContentRect:NSMakeRect(0, 0, 150, 184)
             styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
-        [window initializeAITokenView];
-        XRGAITokenView *view = window.aiTokenView;
+        XRGAITokenView *view = [[XRGAITokenView alloc] initWithFrame:NSMakeRect(0, 0, 150, 184)];
+        [view setValue:[[XRGAITokenMiner alloc] initWithMonitoringEnabled:NO] forKey:@"tokenMiner"];
+        [window.contentView addSubview:view];
+        [view awakeFromNib];
         if (!checkLayout(view, 184) || !checkLayout(view, 18)) return 1;
         setPreferences(NO);
         frameForRate(view, 0);

@@ -45,7 +45,7 @@ static NSString *XRGFormatTokenCount(double n) {
 - (void)awakeFromNib {
     [super awakeFromNib];
 
-    tokenMiner = [[XRGAITokenMiner alloc] init];
+    if (!tokenMiner) tokenMiner = [XRGAITokenMiner new];
 
     parentWindow = (XRGGraphWindow *)[self window];
     if (!parentWindow) {
@@ -327,7 +327,7 @@ static NSString *XRGFormatTokenCount(double n) {
         }
 
         // Ollama legend entry
-        if ([tokenMiner ollamaAvailable]) {
+        if (tokenMiner.ollamaAvailable || tokenMiner.totalOllamaTokens > 0) {
             NSRect ollamaBox = NSMakeRect(legendX, legendY, legendBoxSize, legendBoxSize);
             [ollamaColor set];
             NSRectFill(ollamaBox);

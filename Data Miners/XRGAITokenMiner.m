@@ -337,9 +337,9 @@ static UInt64 XRGCount(id value) {
 // SQLite can see a short-lived thread for the first time after its first request.
 // An ordinary new thread starts at zero. Forks can copy older usage rows, so
 // count only response receipts attributed to the new thread itself.
-static UInt64 XRGFirstCodexUsage(NSString *path, NSString *thread, UInt64 limit) {
+static NSNumber *XRGFirstCodexUsage(NSString *path, NSString *thread, UInt64 limit, BOOL *readOK) {
     FILE *f = fopen(path.fileSystemRepresentation, "r");
-    if (!f) return 0;
+    if (!f) return nil;
     char *line = NULL;
     size_t cap = 0;
     ssize_t n;
@@ -358,15 +358,40 @@ static UInt64 XRGFirstCodexUsage(NSString *path, NSString *thread, UInt64 limit)
                 owned = limit; break;
             }
             if (![r[@"type"] isEqual:@"token_usage_record"] || ![p[@"thread_id"] isEqual:thread]) continue;
+            // A delayed file can already include the next SQL-accounted turn.
+            if (XRGCount(XRGDictionary(p[@"thread_token_usage"])[@"total_tokens"]) > limit) continue;
             NSString *response = p[@"response_id"];
             if (![response isKindOfClass:NSString.class] || [seen containsObject:response]) continue;
             [seen addObject:response];
             owned += XRGCount(XRGDictionary(p[@"usage"])[@"total_tokens"]);
         }
     }
+    *readOK = !ferror(f);
     free(line);
     fclose(f);
-    return MIN(owned, limit);
+    return *readOK && owned ? @(MIN(owned, limit)) : nil;
+}
+
+// FSEvents and directory enumeration can spell the same rollout differently
+// (for example /var and /private/var). Resolve its parent when a writer has
+// announced a path but has not created the rollout file yet.
+static NSString *XRGCanonicalCodexPath(NSString *path) {
+    if (!path.isAbsolutePath) return nil;
+    NSString *normalized = path.stringByStandardizingPath;
+    NSString *ancestor = normalized;
+    char resolved[PATH_MAX];
+    while (!realpath(ancestor.fileSystemRepresentation, resolved)) {
+        if ([ancestor isEqual:@"/"]) return normalized;
+        ancestor = ancestor.stringByDeletingLastPathComponent;
+    }
+    NSString *physical = [NSFileManager.defaultManager stringWithFileSystemRepresentation:resolved length:strlen(resolved)];
+    return [physical stringByAppendingPathComponent:[normalized substringFromIndex:ancestor.length]];
+}
+
+static NSArray<NSNumber *> *XRGDatabaseIdentity(NSString *path) {
+    struct stat st;
+    if (stat(path.fileSystemRepresentation, &st) || !S_ISREG(st.st_mode)) return nil;
+    return @[@(st.st_dev), @(st.st_ino)];
 }
 
 typedef void (^XRGJournalEvents)(NSArray<NSString *> *, BOOL);
@@ -381,7 +406,6 @@ static void XRGJournalChanged(ConstFSEventStreamRef stream, void *context, size_
 
 @interface XRGAITokenMiner ()
 - (NSData *)xrg_syncDataForRequest:(NSURLRequest *)request returningResponse:(NSHTTPURLResponse * _Nullable __autoreleasing *)response error:(NSError * _Nullable __autoreleasing *)error;
-- (void)calculateCosts;
 @end
 
 @implementation XRGAITokenMiner {
@@ -390,7 +414,11 @@ static void XRGJournalChanged(ConstFSEventStreamRef stream, void *context, size_
     ino_t herdrUsageInode;
     NSDictionary<NSString *, NSNumber *> *codexThreadCounts;
     UInt64 codexLiveCount, codexBirthCount, cachedLiveClaude, cachedLiveLegacyCodex, liveClaude, liveLegacyCodex;
-    NSTimeInterval lastCodexSnapshot;
+    NSTimeInterval lastCodexSnapshot, lastCodexDiscovery, codexDirectoryModified, lastCodexBirthCheck;
+    NSArray<NSNumber *> *codexIdentity;
+    NSMutableDictionary *codexPendingBirths, *codexBirthFileStamps;
+    NSUInteger codexGeneration, journalCodexGeneration, publishedCodexGeneration;
+    BOOL codexBirthScanPending, indexCodexJournals;
     dispatch_queue_t journalQueue;
     FSEventStreamRef journalStream;
     BOOL journalScanPending, claudeJournalReady, codexJournalReady, geminiJournalReady;
@@ -410,6 +438,10 @@ static void XRGJournalChanged(ConstFSEventStreamRef stream, void *context, size_
 @synthesize ollamaRunningModels = _ollamaRunningModels;
 
 - (instancetype)init {
+    return [self initWithMonitoringEnabled:YES];
+}
+
+- (instancetype)initWithMonitoringEnabled:(BOOL)enabled {
     self = [super init];
     if (self) {
         // Initialize data sets
@@ -434,7 +466,6 @@ static void XRGJournalChanged(ConstFSEventStreamRef stream, void *context, size_
         lastGeminiOutputCount = 0;
         lastOllamaCount = 0;
         lastHermesCount = 0;
-        lastTotalCost = 0.0;
 
         // Initialize input/output token counters for cost calculation
         claudeInputTokens = 0;
@@ -467,7 +498,7 @@ static void XRGJournalChanged(ConstFSEventStreamRef stream, void *context, size_
         // Initialize paths
         NSString *homeDir = NSHomeDirectory();
         jsonlProjectsPath = [homeDir stringByAppendingPathComponent:@".claude/projects"];
-        codexSessionsPath = [homeDir stringByAppendingPathComponent:@".codex/sessions"];
+        codexSessionsPath = XRGCanonicalCodexPath([homeDir stringByAppendingPathComponent:@".codex/sessions"]);
         geminiTmpPath = [homeDir stringByAppendingPathComponent:@".gemini/tmp"];
         dbPath = [homeDir stringByAppendingPathComponent:@".claude/monitoring/claude_usage.db"];
         otelEndpoint = @"http://localhost:8889/metrics";
@@ -478,7 +509,11 @@ static void XRGJournalChanged(ConstFSEventStreamRef stream, void *context, size_
         codexIndex = [XRGUsageIndex new];
         rateSamples = [NSMutableArray array];
         journalQueue = dispatch_queue_create("com.xrg.token-transcripts", DISPATCH_QUEUE_SERIAL);
-        codexStatePath = [self findCodexState];
+        codexPendingBirths = [NSMutableDictionary dictionary];
+        codexBirthFileStamps = [NSMutableDictionary dictionary];
+        if (enabled) codexStatePath = [self findCodexState];
+        codexIdentity = codexStatePath ? XRGDatabaseIdentity(codexStatePath) : nil;
+        indexCodexJournals = !codexStatePath;
         herdrUsagePath = [[NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES) firstObject]
             stringByAppendingPathComponent:@"herdr-control/local-model-usage.sqlite3"];
         geminiFileCache = [[NSMutableDictionary alloc] init];
@@ -509,6 +544,8 @@ static void XRGJournalChanged(ConstFSEventStreamRef stream, void *context, size_
         // Create background queue for non-blocking file operations
         jsonlParsingQueue = dispatch_queue_create("com.xrg.jsonl.parsing", DISPATCH_QUEUE_SERIAL);
         cacheSemaphore = dispatch_semaphore_create(1);
+
+        if (!enabled) return self;
 
         // Detect best data collection strategy (for Claude)
         [self detectBestStrategy];
@@ -588,7 +625,9 @@ static void XRGJournalChanged(ConstFSEventStreamRef stream, void *context, size_
     lastGeminiOutputCount = 0;
     lastOllamaCount = 0;
     lastHermesCount = 0;
-    lastTotalCost = 0.0;
+    hasGeminiAccountingBaseline = NO;
+    sampledGeminiCost = 0.0;
+    memset(lastProviderCosts, 0, sizeof(lastProviderCosts));
 
     // Reset input/output token counters
     claudeInputTokens = 0;
@@ -676,6 +715,9 @@ static void XRGJournalChanged(ConstFSEventStreamRef stream, void *context, size_
 - (void)getLatestTokenInfo {
     BOOL success = NO;
 
+    // A CLI may create its transcript directory after XRG starts.
+    if (activeStrategy == XRGAIDataStrategyNone) [self detectBestStrategy];
+
     // === Fetch Claude Code tokens ===
     switch (activeStrategy) {
         case XRGAIDataStrategyJSONL:
@@ -736,6 +778,7 @@ static void XRGJournalChanged(ConstFSEventStreamRef stream, void *context, size_
         if (ready[i]) rateBaselines |= mask;
         else rateBaselines &= ~mask;
     }
+    if (!contiguous) [rateSamples removeAllObjects];
     if (received) [rateSamples addObject:@[@(now), @(delta[0]), @(delta[1]), @(delta[2]), @(delta[3]), @(delta[4])]];
     while (rateSamples.count && now - rateSamples.firstObject.firstObject.doubleValue >= rateWindow)
         [rateSamples removeObjectAtIndex:0];
@@ -747,22 +790,24 @@ static void XRGJournalChanged(ConstFSEventStreamRef stream, void *context, size_
         *rates[i] = window[i]/rateWindow;
     lastSampleMoment = now;
 
-    // Record events for budget tracking
-    if (delta[2] > 0) {
-        UInt64 inputDelta = geminiInputTokens >= lastGeminiInputCount ? geminiInputTokens - lastGeminiInputCount : 0;
-        UInt64 outputDelta = geminiOutputTokens >= lastGeminiOutputCount ? geminiOutputTokens - lastGeminiOutputCount : 0;
-        [[XRGAITokensObserver shared] recordEventWithPromptTokens:(NSUInteger)inputDelta
-                                                 completionTokens:(NSUInteger)outputDelta
-                                                            model:@"Gemini"
-                                                         provider:@"Google"];
+    // Budgets count each published input/output increase once, including usage
+    // during a gap that the live graph cannot assign to a sampling interval.
+    if (geminiReady) {
+        UInt64 inputDelta = geminiInputTokens - MIN(geminiInputTokens, lastGeminiInputCount);
+        UInt64 outputDelta = geminiOutputTokens - MIN(geminiOutputTokens, lastGeminiOutputCount);
+        if (hasGeminiAccountingBaseline && (inputDelta || outputDelta)) {
+            [[XRGAITokensObserver shared] recordEventWithPromptTokens:(NSUInteger)inputDelta
+                                                     completionTokens:(NSUInteger)outputDelta
+                                                                model:@"Gemini" provider:@"Google"];
+        }
+        hasGeminiAccountingBaseline = YES;
+        lastGeminiInputCount = geminiInputTokens;
+        lastGeminiOutputCount = geminiOutputTokens;
     }
 
-    // Update last counts
     lastClaudeCount = claudeCounter;
     lastCodexCount = codexCounter;
     lastGeminiCount = _totalGeminiTokens;
-    lastGeminiInputCount = geminiInputTokens;
-    lastGeminiOutputCount = geminiOutputTokens;
     lastOllamaCount = _totalOllamaTokens;
     lastHermesCount = _totalHermesTokens;
 
@@ -773,12 +818,16 @@ static void XRGJournalChanged(ConstFSEventStreamRef stream, void *context, size_
     if (ollamaTokens) [ollamaTokens setNextValue:currentOllamaRate];
     if (hermesTokens) [hermesTokens setNextValue:currentHermesRate];
 
-    // === Calculate costs ===
-    [self calculateCosts];
-
-    // Calculate cost rate ($/second) - CRITICAL: Calculate BEFORE updating lastTotalCost
-    currentCostRate = received && contiguous && lastTotalCost > 0 ? MAX(0.0, _totalCostUSD - lastTotalCost) / elapsed : 0;
-    lastTotalCost = _totalCostUSD;
+    double costs[] = {self.claudeCostUSD, self.codexCostUSD, self.geminiCostUSD, 0, hermesCostUSD};
+    _totalCostUSD = 0;
+    currentCostRate = 0;
+    for (NSUInteger i = 0; i < 5; i++) {
+        _totalCostUSD += costs[i];
+        // Only a provider with new measured tokens can contribute to the burn rate.
+        // Its first cumulative cost may include years of historical usage.
+        if (delta[i]) currentCostRate += MAX(0.0, costs[i] - lastProviderCosts[i]) / elapsed;
+        if (ready[i]) lastProviderCosts[i] = costs[i];
+    }
 
     // Store cost rate in data set (scaled by 1000 for visibility in graph)
     if (costPerSecond) [costPerSecond setNextValue:(CGFloat)(currentCostRate * 1000.0)];
@@ -831,6 +880,8 @@ static void XRGJournalChanged(ConstFSEventStreamRef stream, void *context, size_
 // SQLITE_OPEN_READONLY sees committed WAL frames. immutable=1 would silently
 // read the last checkpoint while a running Hermes appends new usage to its WAL.
 - (NSDictionary *)hermesUsageAtPath:(NSString *)path {
+    NSArray *identity = XRGDatabaseIdentity(path);
+    if (!identity) return nil;
     sqlite3 *db = NULL;
     if (sqlite3_open_v2(path.fileSystemRepresentation, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
         if (db) sqlite3_close(db);
@@ -858,8 +909,8 @@ static void XRGJournalChanged(ConstFSEventStreamRef stream, void *context, size_
     }
     sqlite3_finalize(stmt);
     sqlite3_close(db);
-    if (status != SQLITE_DONE) return nil;
-    return @{@"models": models, @"total": @(total)};
+    if (status != SQLITE_DONE || ![XRGDatabaseIdentity(path) isEqual:identity]) return nil;
+    return @{@"models": models, @"total": @(total), @"identity": identity};
 }
 
 - (BOOL)fetchFromHermesDatabase {
@@ -885,7 +936,7 @@ static void XRGJournalChanged(ConstFSEventStreamRef stream, void *context, size_
             UInt64 total = [current[@"total"] unsignedLongLongValue];
             UInt64 before = [previous[@"total"] unsignedLongLongValue];
             // Adding a profile or replacing its counters establishes a baseline.
-            if (previous && total >= before) reportedDelta += total - before;
+            if ([previous[@"identity"] isEqual:current[@"identity"]] && total >= before) reportedDelta += total - before;
         }
         // Keep coherent totals if a writer temporarily holds a store lock.
         if (current || previous) snapshots[path] = current ?: previous;
@@ -1070,6 +1121,7 @@ static void XRGJournalChanged(ConstFSEventStreamRef stream, void *context, size_
     codexIndex.tracking = YES;
     cachedLiveLegacyCodex = codexIndex.live;
     cachedCodexTokens = codexIndex.total;
+    publishedCodexGeneration = journalCodexGeneration;
     codexJournalReady = YES;
     dispatch_semaphore_signal(cacheSemaphore);
 }
@@ -1081,7 +1133,7 @@ static void XRGJournalChanged(ConstFSEventStreamRef stream, void *context, size_
         if (!miner) return;
         if (rescan) {
             [miner updateJSONLCacheInBackground];
-            if (!miner->codexStatePath) [miner updateCodexCacheInBackground];
+            if (miner->indexCodexJournals) [miner updateCodexCacheInBackground];
             return;
         }
         BOOL claudeChanged = NO, codexChanged = NO;
@@ -1089,9 +1141,12 @@ static void XRGJournalChanged(ConstFSEventStreamRef stream, void *context, size_
             if ([miner isPersonalTranscript:path under:miner->jsonlProjectsPath]) {
                 [miner->claudeIndex readPath:path claude:YES];
                 claudeChanged = YES;
-            } else if (!miner->codexStatePath && [miner isPersonalTranscript:path under:miner->codexSessionsPath]) {
-                [miner->codexIndex readPath:path claude:NO];
-                codexChanged = YES;
+            } else if (miner->indexCodexJournals && [path.lastPathComponent hasPrefix:@"rollout-"]) {
+                NSString *rollout = XRGCanonicalCodexPath(path);
+                if ([miner isPersonalTranscript:rollout under:miner->codexSessionsPath]) {
+                    [miner->codexIndex readPath:rollout claude:NO];
+                    codexChanged = YES;
+                }
             }
         }
         if (claudeChanged) [miner publishClaudeIndex];
@@ -1103,7 +1158,7 @@ static void XRGJournalChanged(ConstFSEventStreamRef stream, void *context, size_
         }
     };
     FSEventStreamContext context = {0, (__bridge void *)changed, CFRetain, CFRelease, NULL};
-    NSArray *roots = codexStatePath ? @[jsonlProjectsPath] : @[jsonlProjectsPath, codexSessionsPath];
+    NSArray *roots = @[jsonlProjectsPath, codexSessionsPath];
     journalStream = FSEventStreamCreate(NULL, XRGJournalChanged, &context, (__bridge CFArrayRef)roots,
                                         kFSEventStreamEventIdSinceNow, 0.25,
                                         kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagFileEvents |
@@ -1136,7 +1191,7 @@ static void XRGJournalChanged(ConstFSEventStreamRef stream, void *context, size_
     }
     dispatch_async(journalQueue, ^{
         if ([[NSFileManager defaultManager] fileExistsAtPath:self->jsonlProjectsPath]) [self updateJSONLCacheInBackground];
-        if (!self->codexStatePath) [self updateCodexCacheInBackground];
+        if (self->indexCodexJournals) [self updateCodexCacheInBackground];
         @synchronized (self->journalQueue) { self->journalScanPending = NO; }
     });
 }
@@ -1167,32 +1222,130 @@ static void XRGJournalChanged(ConstFSEventStreamRef stream, void *context, size_
     return index.total;
 }
 
+// The state file can be replaced at the same path, or a newer schema can be
+// created while XRG is running. A locked current database is still the source.
 - (NSString *)findCodexState {
-    NSString *home = [codexSessionsPath stringByDeletingLastPathComponent];
-    NSArray *files = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:home error:NULL];
+    NSString *home = codexSessionsPath.stringByDeletingLastPathComponent;
+    NSArray *files = [NSFileManager.defaultManager contentsOfDirectoryAtPath:home error:NULL];
     for (NSString *name in [files sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
         return [b compare:a options:NSNumericSearch];
     }]) {
         if (![name hasPrefix:@"state_"] || ![name.pathExtension isEqual:@"sqlite"]) continue;
+        NSString *version = [name.stringByDeletingPathExtension substringFromIndex:@"state_".length];
+        if (!version.length || [version rangeOfCharacterFromSet:NSCharacterSet.decimalDigitCharacterSet.invertedSet].location != NSNotFound) continue;
         NSString *path = [home stringByAppendingPathComponent:name];
         sqlite3 *db = NULL;
         sqlite3_stmt *stmt = NULL;
-        BOOL compatible = sqlite3_open_v2(path.fileSystemRepresentation, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
-            sqlite3_prepare_v2(db, "SELECT id,tokens_used,created_at,rollout_path FROM threads WHERE cwd IS NOT NULL LIMIT 0", -1, &stmt, NULL) == SQLITE_OK;
+        int rc = sqlite3_open_v2(path.fileSystemRepresentation, &db, SQLITE_OPEN_READONLY, NULL);
+        if (rc == SQLITE_OK)
+            rc = sqlite3_prepare_v2(db, "SELECT id,tokens_used,created_at,rollout_path FROM threads WHERE cwd IS NOT NULL LIMIT 0", -1, &stmt, NULL);
         sqlite3_finalize(stmt);
         sqlite3_close(db);
-        if (compatible) return path;
+        if (rc == SQLITE_OK || ((rc == SQLITE_BUSY || rc == SQLITE_LOCKED) && [path isEqual:codexStatePath])) return path;
     }
     return nil;
 }
 
+- (void)refreshCodexSource:(BOOL)force {
+    NSString *home = codexSessionsPath.stringByDeletingLastPathComponent;
+    struct stat directory;
+    NSTimeInterval modified = stat(home.fileSystemRepresentation, &directory) == 0
+        ? directory.st_mtimespec.tv_sec + directory.st_mtimespec.tv_nsec / 1e9 : 0;
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    NSArray *identity = codexStatePath ? XRGDatabaseIdentity(codexStatePath) : nil;
+    BOOL sameFile = [identity isEqual:codexIdentity] || (!identity && !codexIdentity);
+    NSTimeInterval sinceDiscovery = now - lastCodexDiscovery;
+    if (!force && sameFile && (sinceDiscovery < .25 || (modified == codexDirectoryModified && sinceDiscovery < 5))) return;
+    lastCodexDiscovery = now;
+    codexDirectoryModified = modified;
+    NSString *next = [self findCodexState];
+    if (![next isEqual:codexStatePath]) identity = next ? XRGDatabaseIdentity(next) : nil;
+    if ((!next && !codexStatePath) || ([next isEqual:codexStatePath] && [identity isEqual:codexIdentity])) return;
+
+    codexStatePath = next;
+    codexIdentity = identity;
+    codexThreadCounts = nil;
+    lastCodexSnapshot = 0;
+    codexLiveCount = 0;
+    rateBaselines &= ~(1u << 1); // SQLite and rollout counters have independent baselines.
+    NSUInteger generation;
+    @synchronized (journalQueue) {
+        generation = ++codexGeneration;
+        codexBirthCount = 0;
+        codexBirthScanPending = NO;
+        [codexPendingBirths removeAllObjects];
+        [codexBirthFileStamps removeAllObjects];
+    }
+    dispatch_async(journalQueue, ^{
+        self->indexCodexJournals = !next;
+        self->journalCodexGeneration = generation;
+        if (!next) {
+            // Do not treat activity imported while SQLite was authoritative as new.
+            self->codexIndex = [XRGUsageIndex new];
+            [self updateCodexCacheInBackground];
+        }
+    });
+}
+
+// A thread row can reach SQLite before its rollout is available. Keep its first
+// counter until the file identifies its own usage. Only a changed file is parsed.
+- (void)confirmCodexBirths:(NSDictionary *)births counts:(NSDictionary *)counts {
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    @synchronized (journalQueue) {
+        for (NSString *thread in codexPendingBirths.allKeys) {
+            if (!counts[thread]) {
+                [codexPendingBirths removeObjectForKey:thread];
+                [codexBirthFileStamps removeObjectForKey:thread];
+            }
+        }
+        [codexPendingBirths addEntriesFromDictionary:births];
+        if (codexBirthScanPending || !codexPendingBirths.count || now - lastCodexBirthCheck < 0.25) return;
+        NSDictionary *jobs = [codexPendingBirths copy];
+        NSUInteger generation = codexGeneration;
+        lastCodexBirthCheck = now;
+        codexBirthScanPending = YES;
+        dispatch_async(journalQueue, ^{
+            for (NSString *thread in jobs) {
+                NSArray *job = jobs[thread];
+                NSString *path = job[0];
+                struct stat st;
+                if (!path.length || lstat(path.fileSystemRepresentation, &st) || !S_ISREG(st.st_mode)) continue;
+                NSArray *stamp = @[@(st.st_dev), @(st.st_ino), @(st.st_size), @(st.st_mtimespec.tv_sec), @(st.st_mtimespec.tv_nsec)];
+                @synchronized (self->journalQueue) {
+                    if (self->codexGeneration != generation) return;
+                    if ([self->codexBirthFileStamps[thread] isEqual:stamp]) continue;
+                }
+                BOOL readOK = NO;
+                NSNumber *owned = XRGFirstCodexUsage(path, thread, [job[1] unsignedLongLongValue], &readOK);
+                @synchronized (self->journalQueue) {
+                    if (self->codexGeneration != generation) return;
+                    if (![self->codexPendingBirths[thread] isEqual:job]) continue;
+                    if (owned) {
+                        self->codexBirthCount += owned.unsignedLongLongValue;
+                        [self->codexPendingBirths removeObjectForKey:thread];
+                        [self->codexBirthFileStamps removeObjectForKey:thread];
+                    } else if (readOK) {
+                        self->codexBirthFileStamps[thread] = stamp;
+                    }
+                }
+            }
+            @synchronized (self->journalQueue) {
+                if (self->codexGeneration == generation) self->codexBirthScanPending = NO;
+            }
+        });
+    }
+}
+
 - (BOOL)fetchFromCodexCLI {
+    [self refreshCodexSource:NO];
     if (!codexStatePath) {
         [self scheduleJournalScan];
         dispatch_semaphore_wait(cacheSemaphore, DISPATCH_TIME_FOREVER);
-        _totalCodexTokens = cachedCodexTokens;
-        liveLegacyCodex = cachedLiveLegacyCodex;
-        BOOL ready = codexJournalReady;
+        BOOL ready = codexJournalReady && publishedCodexGeneration == codexGeneration;
+        if (ready) {
+            _totalCodexTokens = cachedCodexTokens;
+            liveLegacyCodex = cachedLiveLegacyCodex;
+        }
         dispatch_semaphore_signal(cacheSemaphore);
         return ready;
     }
@@ -1202,6 +1355,13 @@ static void XRGJournalChanged(ConstFSEventStreamRef stream, void *context, size_
     UInt64 total = 0, increases = 0;
     NSTimeInterval observed = NSDate.date.timeIntervalSince1970;
     NSMutableDictionary<NSString *,NSArray *> *births = [NSMutableDictionary dictionary];
+    NSMutableDictionary *missingBirthPaths = [NSMutableDictionary dictionary];
+    @synchronized (journalQueue) {
+        for (NSString *thread in codexPendingBirths) {
+            NSArray *job = codexPendingBirths[thread];
+            if (![job[0] length]) missingBirthPaths[thread] = job[1];
+        }
+    }
     const char *sql = "SELECT id,tokens_used,created_at,rollout_path FROM threads WHERE instr(lower(cwd),'cfgi')=0";
     int rc = sqlite3_open_v2(codexStatePath.fileSystemRepresentation, &db, SQLITE_OPEN_READONLY, NULL);
     if (rc == SQLITE_OK) rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
@@ -1214,11 +1374,13 @@ static void XRGJournalChanged(ConstFSEventStreamRef stream, void *context, size_
             if (!key) continue;
             NSNumber *previous = codexThreadCounts[key];
             if (previous && value > previous.unsignedLongLongValue) increases += value - previous.unsignedLongLongValue;
-            if (!previous && codexThreadCounts && value && sqlite3_column_int64(stmt, 2) >= floor(lastCodexSnapshot)) {
+            BOOL newborn = !previous && codexThreadCounts && value && sqlite3_column_int64(stmt, 2) >= floor(lastCodexSnapshot);
+            if (newborn || missingBirthPaths[key]) {
                 const char *rawPath = (const char *)sqlite3_column_text(stmt, 3);
-                NSString *path = rawPath ? [NSString stringWithUTF8String:rawPath] : nil;
-                if (path && [self isPersonalTranscript:path under:codexSessionsPath])
-                    births[key] = @[path, @(value)];
+                NSString *path = rawPath && rawPath[0] ? [NSString stringWithUTF8String:rawPath] : nil;
+                if (path) path = XRGCanonicalCodexPath(path) ?: path;
+                if (!path || [self isPersonalTranscript:path under:codexSessionsPath])
+                    births[key] = @[path ?: @"", missingBirthPaths[key] ?: @(value)];
             }
             counts[key] = @(value);
             total += value;
@@ -1226,15 +1388,17 @@ static void XRGJournalChanged(ConstFSEventStreamRef stream, void *context, size_
     }
     sqlite3_finalize(stmt);
     sqlite3_close(db);
-    if (rc != SQLITE_DONE) return NO;
-    if (births.count) dispatch_async(journalQueue, ^{
-        UInt64 confirmed = 0;
-        for (NSString *key in births) {
-            NSArray *data = births[key];
-            confirmed += XRGFirstCodexUsage(data[0], key, [data[1] unsignedLongLongValue]);
-        }
-        @synchronized (self->journalQueue) { self->codexBirthCount += confirmed; }
-    });
+    if (rc != SQLITE_DONE) {
+        // A temporary lock leaves our last coherent counters intact.
+        if (rc == SQLITE_BUSY || rc == SQLITE_LOCKED) return codexThreadCounts != nil;
+        [self refreshCodexSource:YES];
+        return NO;
+    }
+    if (![XRGDatabaseIdentity(codexStatePath) isEqual:codexIdentity]) {
+        [self refreshCodexSource:YES];
+        return NO;
+    }
+    [self confirmCodexBirths:births counts:counts];
     lastCodexSnapshot = observed;
     _totalCodexTokens = total;
     // New or imported threads can already contain inherited history. Deltas
@@ -1256,6 +1420,7 @@ static void XRGJournalChanged(ConstFSEventStreamRef stream, void *context, size_
     _totalGeminiTokens = cachedGeminiTokens;
     geminiInputTokens = cachedGeminiInputTokens;
     geminiOutputTokens = cachedGeminiOutputTokens;
+    sampledGeminiCost = cachedGeminiCost;
     dispatch_semaphore_signal(cacheSemaphore);
 
     // Check if we should trigger background update (throttled)
@@ -1283,6 +1448,8 @@ static void XRGJournalChanged(ConstFSEventStreamRef stream, void *context, size_
 typedef struct {
     UInt64 input, output, total;
     double inputCost, outputCost;
+    XRGModelPricing pricing;
+    BOOL namedModel;
 } XRGGeminiUsage;
 
 static XRGGeminiUsage XRGUnboxGeminiUsage(NSValue *value) {
@@ -1297,10 +1464,15 @@ static void XRGMergeGeminiUsage(NSMutableDictionary *receipts, NSArray *key, XRG
     NSValue *existing = receipts[key];
     if (existing) {
         XRGGeminiUsage prior = XRGUnboxGeminiUsage(existing);
-        if (next.input <= prior.input && next.output <= prior.output && next.total <= prior.total) return;
-        if (prior.input >= next.input) { next.input = prior.input; next.inputCost = prior.inputCost; }
-        if (prior.output >= next.output) { next.output = prior.output; next.outputCost = prior.outputCost; }
+        next.input = MAX(prior.input, next.input);
+        next.output = MAX(prior.output, next.output);
         next.total = MAX(prior.total, next.total);
+        if (prior.namedModel && !next.namedModel) {
+            next.pricing = prior.pricing;
+            next.namedModel = YES;
+        }
+        next.inputCost = next.input * next.pricing.inputPrice / 1e6;
+        next.outputCost = next.output * next.pricing.outputPrice / 1e6;
     }
     receipts[key] = [NSValue valueWithBytes:&next objCType:@encode(XRGGeminiUsage)];
 }
@@ -1317,7 +1489,7 @@ static void XRGReadGeminiMessage(NSMutableDictionary *receipts, NSDictionary *ms
     NSString *model = [msg[@"model"] isKindOfClass:NSString.class] ? msg[@"model"] : defaultModel;
     XRGModelPricing price = getGeminiModelPricing(model);
     XRGGeminiUsage usage = { input, output, total, input * price.inputPrice / 1e6,
-                             output * price.outputPrice / 1e6 };
+                             output * price.outputPrice / 1e6, price, model.length > 0 };
     NSString *messageID = msg[@"id"];
     NSArray *key = [messageID isKindOfClass:NSString.class] && messageID.length
         ? @[session ?: path, messageID] : @[path, @(index)];
@@ -1376,8 +1548,10 @@ static XRGGeminiUsage XRGSumGeminiReceipts(NSDictionary *receipts) {
 
 - (void)updateGeminiCacheInBackground {
     NSFileManager *fm = NSFileManager.defaultManager;
-    NSArray *projects = [fm contentsOfDirectoryAtPath:geminiTmpPath error:nil];
-    if (!projects) return;
+    NSError *error = nil;
+    NSArray *projects = [fm contentsOfDirectoryAtPath:geminiTmpPath error:&error];
+    if (!projects && !([error.domain isEqualToString:NSCocoaErrorDomain] &&
+                       (error.code == NSFileReadNoSuchFileError || error.code == NSFileNoSuchFileError))) return;
     BOOL changed = NO;
     for (NSString *project in projects) {
         if ([project.lowercaseString containsString:@"cfgi"]) continue;
@@ -1504,61 +1678,6 @@ static XRGGeminiUsage XRGSumGeminiReceipts(NSDictionary *receipts) {
 
 #pragma mark - Cost Intelligence Methods
 
-- (void)calculateCosts {
-    // Calculate costs using DYNAMIC PER-MODEL PRICING
-    // Claude: Use per-model cost calculated during JSONL parsing (accurate)
-    // Codex/Gemini: Use default pricing with estimation (model name parsing TODO)
-
-    double claudeCost = 0.0;
-    double codexCost = 0.0;
-    double geminiCost = 0.0;
-
-    // CLAUDE: Use per-model calculated cost if available (from JSONL parsing)
-    NSNumber *perModelCost = claudeModelCosts[@"_total"];
-    if (perModelCost && [perModelCost doubleValue] > 0) {
-        // We have accurate per-model costs calculated during file parsing
-        claudeCost = [perModelCost doubleValue];
-    } else if (claudeInputTokens > 0 || claudeOutputTokens > 0) {
-        // Fallback: Use default Sonnet pricing with actual input/output counts
-        claudeCost = (claudeInputTokens / 1000000.0) * kClaudeDefaultInputPrice +
-                     (claudeOutputTokens / 1000000.0) * kClaudeDefaultOutputPrice;
-    } else if (_totalClaudeTokens > 0) {
-        // Last resort: Estimate with 70/30 split and default pricing
-        UInt64 estimatedInput = (UInt64)(_totalClaudeTokens * 0.70);
-        UInt64 estimatedOutput = _totalClaudeTokens - estimatedInput;
-        claudeCost = (estimatedInput / 1000000.0) * kClaudeDefaultInputPrice +
-                     (estimatedOutput / 1000000.0) * kClaudeDefaultOutputPrice;
-    }
-
-    // CODEX: Use default pricing (model name parsing in Codex JSONL TODO)
-    if (codexInputTokens > 0 || codexOutputTokens > 0) {
-        codexCost = (codexInputTokens / 1000000.0) * kCodexDefaultInputPrice +
-                    (codexOutputTokens / 1000000.0) * kCodexDefaultOutputPrice;
-    } else if (_totalCodexTokens > 0) {
-        UInt64 estimatedInput = (UInt64)(_totalCodexTokens * 0.70);
-        UInt64 estimatedOutput = _totalCodexTokens - estimatedInput;
-        codexCost = (estimatedInput / 1000000.0) * kCodexDefaultInputPrice +
-                    (estimatedOutput / 1000000.0) * kCodexDefaultOutputPrice;
-    }
-
-    // GEMINI: Use accurate cached cost if available, otherwise estimate
-    if (cachedGeminiCost > 0.0) {
-        geminiCost = cachedGeminiCost;
-    } else if (geminiInputTokens > 0 || geminiOutputTokens > 0) {
-        geminiCost = (geminiInputTokens / 1000000.0) * kGeminiDefaultInputPrice +
-                     (geminiOutputTokens / 1000000.0) * kGeminiDefaultOutputPrice;
-    } else if (_totalGeminiTokens > 0) {
-        UInt64 estimatedInput = (UInt64)(_totalGeminiTokens * 0.70);
-        UInt64 estimatedOutput = _totalGeminiTokens - estimatedInput;
-        geminiCost = (estimatedInput / 1000000.0) * kGeminiDefaultInputPrice +
-                     (estimatedOutput / 1000000.0) * kGeminiDefaultOutputPrice;
-    }
-
-    // HERMES: cost comes straight from its own DB (actual/estimated_cost_usd),
-    // already aggregated in fetchFromHermesDatabase. Do not re-price it.
-    _totalCostUSD = claudeCost + codexCost + geminiCost + hermesCostUSD;
-}
-
 - (double)costPerHour {
     // Calculate $/hour based on current rate ($/second)
     // currentCostRate is $/second, so multiply by 3600
@@ -1604,8 +1723,8 @@ static XRGGeminiUsage XRGSumGeminiReceipts(NSDictionary *receipts) {
 }
 
 - (double)geminiCostUSD {
-    if (cachedGeminiCost > 0.0) {
-        return cachedGeminiCost;
+    if (sampledGeminiCost > 0.0) {
+        return sampledGeminiCost;
     }
     
     if (geminiInputTokens > 0 || geminiOutputTokens > 0) {

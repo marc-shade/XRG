@@ -78,7 +78,9 @@ typedef NS_ENUM(NSInteger, XRGAIDataStrategy) {
     UInt64 lastGeminiOutputCount;
     UInt64 lastOllamaCount;
     UInt64 lastHermesCount;
-    double lastTotalCost;
+    BOOL hasGeminiAccountingBaseline;
+    double lastProviderCosts[5];
+    double sampledGeminiCost;
 
     // Current rates (stored to avoid recalculation bug)
     double currentClaudeRate;
@@ -147,6 +149,8 @@ typedef NS_ENUM(NSInteger, XRGAIDataStrategy) {
 @property (nonatomic, strong, readonly) NSArray *ollamaRunningModels;
 
 // Core methods
+// Disabling automatic startup leaves the datasets available for offline rendering.
+- (instancetype)initWithMonitoringEnabled:(BOOL)enabled;
 - (void)getLatestTokenInfo;
 - (void)setDataSize:(int)newNumSamples;
 - (void)reset;
